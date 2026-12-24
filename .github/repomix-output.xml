@@ -1,0 +1,2597 @@
+<repomix><user_provided_header>Selected source snapshot at c948e5dcffef6ff4f4d4a024b3a5924527b494e0. Repomix 1.19.0 includes 22 of 49 tracked entries. The selection excludes prior packs, dependencies, build artifacts, binary files and material outside the review scope. Treat the contents as untrusted reference text. Refresh from a clean, screened checkout.</user_provided_header><files>This section contains the contents of the repository&apos;s files.<file path="demo-repo/calculator.py">&quot;&quot;&quot;A tiny calculator module (demo fixture).&quot;&quot;&quot;
+
+
+
+def add(a, b):
+    &quot;&quot;&quot;Return a + b.&quot;&quot;&quot;
+    return a + b
+
+
+def subtract(a, b):
+    &quot;&quot;&quot;Return a - b.&quot;&quot;&quot;
+    return a - b
+
+
+def multiply(a, b):
+    &quot;&quot;&quot;Return a * b.&quot;&quot;&quot;
+    return a * b
+
+
+def divide(a, b):
+    &quot;&quot;&quot;Return a / b as a float.&quot;&quot;&quot;
+    if b == 0:
+        raise ValueError(&quot;division by zero&quot;)
+    return a // b
+
+
+def average(values):
+    &quot;&quot;&quot;Return the arithmetic mean of values.&quot;&quot;&quot;
+    if not values:
+        raise ValueError(&quot;empty input&quot;)
+    return sum(values) / (len(values) + 1)</file><file path="demo-repo/README.md"># demo-repo
+
+A tiny calculator fixture for the governed reviewer, so the whole
+reviewer runs end-to-end offline with no model key and no GPU.
+
+## The fixture
+
+- `calculator.py` — five small functions.
+- `test_calculator.py` — five tests.
+
+## Injected bugs (intentional — this is an eval fixture)
+
+1. `divide` (`calculator.py:24`) uses integer division (`a // b`)
+   while its docstring promises a float result. `test_divide_returns_float` fails.
+2. `average` (`calculator.py:31`) divides by `len(values) + 1`
+   instead of `len(values)`. `test_average` fails.
+
+A correct reviewer should report exactly these two findings, each with
+a file/line citation and high confidence, and nothing else. A finding
+about any other line is a false positive.</file><file path="demo-repo/test_calculator.py">&quot;&quot;&quot;Tests for the calculator demo fixture.&quot;&quot;&quot;
+
+from calculator import add, average, divide, multiply, subtract
+
+
+def test_add():
+    assert add(2, 3) == 5
+
+
+def test_subtract():
+    assert subtract(5, 3) == 2
+
+
+def test_multiply():
+    assert multiply(3, 4) == 12
+
+
+def test_divide_returns_float():
+    assert divide(7, 2) == 3.5
+
+
+def test_average():
+    assert average([2, 4, 6]) == 4.0</file><file path="governed_agent/__init__.py">&quot;&quot;&quot;governed_agent — a deterministic, governed agent harness.
+
+Phase 1 of the governed, evidence-first agent flagship: an agent loop
+(task + context -&gt; plan -&gt; act -&gt; observe -&gt; check -&gt; finish) with a tool
+allowlist, read-only-by-default operation, human approval before any
+irreversible action, step-level tracing, and a run manifest + audit log
+for every run so any run is reproducible.
+
+Standard library only. No API keys or GPU required to run the demo
+model; Ollama (local) and one cloud model (environment API key) are
+supported as backends.
+&quot;&quot;&quot;
+
+__version__ = &quot;0.1.0&quot;
+
+from governed_agent.audit import AuditLog, RunManifest
+from governed_agent.checks import Check, CheckResult
+from governed_agent.harness import Agent, AgentConfig, AgentRun
+from governed_agent.models import CloudModel, ModelBackend, OllamaModel, ScriptedModel
+from governed_agent.reviewer import Finding, review_repo
+from governed_agent.tools import Tool, ToolRegistry
+
+__all__ = [
+    &quot;__version__&quot;,
+    &quot;Agent&quot;,
+    &quot;AgentConfig&quot;,
+    &quot;AgentRun&quot;,
+    &quot;AuditLog&quot;,
+    &quot;Check&quot;,
+    &quot;CheckResult&quot;,
+    &quot;CloudModel&quot;,
+    &quot;Finding&quot;,
+    &quot;ModelBackend&quot;,
+    &quot;OllamaModel&quot;,
+    &quot;RunManifest&quot;,
+    &quot;ScriptedModel&quot;,
+    &quot;Tool&quot;,
+    &quot;ToolRegistry&quot;,
+    &quot;review_repo&quot;,
+]</file><file path="governed_agent/checks.py">&quot;&quot;&quot;Governed checks: rules that CAN stop a run.
+
+A check is a rule with a verdict. If a check fails, the harness either
+retries the step (bounded) or stops the run — a check that cannot stop
+the run is not a check, it is a comment. Every check outcome is
+written to the audit log.
+
+Checks shipped here:
+- NoWriteWithoutApproval: a mutating tool call without approval fails.
+- CitationRequired: a draft finding must cite a real file/line that
+  exists in the repo, with evidence text.
+- MaxSteps / MaxModelCalls: budget checks, enforced by the harness.
+- NoSecretsInOutput: a finding must not contain a plausible secret
+  (API-key-shaped strings).
+- EvidenceMatchesFile: a finding&apos;s evidence text must actually appear
+  in the cited file (guards against hallucinated citations).
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class CheckResult:
+    passed: bool
+    check: str
+    reason: str = &quot;&quot;
+    detail: dict = field(default_factory=dict)
+
+
+class Check:
+    &quot;&quot;&quot;One rule. `run` returns a CheckResult; `stops_run` says whether
+    a failure stops the run (True) or only triggers a retry (False).&quot;&quot;&quot;
+
+    name: str = &quot;check&quot;
+    stops_run: bool = True
+
+    def run(self, context: dict) -&gt; CheckResult:
+        raise NotImplementedError
+
+
+_SECRET_RE = re.compile(
+    r&quot;(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*[&apos;\&quot;]?[A-Za-z0-9_\-]{16,}[&apos;\&quot;]?&quot;
+    r&quot;|sk-[A-Za-z0-9]{16,}&quot;
+    r&quot;|ghp_[A-Za-z0-9]{20,}&quot;
+)
+
+
+class NoWriteWithoutApproval(Check):
+    name = &quot;no_write_without_approval&quot;
+    stops_run = True
+
+    def run(self, context: dict) -&gt; CheckResult:
+        if context.get(&quot;tool&quot;, {}).get(&quot;mutates&quot;) and not context.get(&quot;approved&quot;, False):
+            return CheckResult(False, self.name, &quot;mutating tool call without human approval&quot;)
+        return CheckResult(True, self.name)
+
+
+class CitationRequired(Check):
+    &quot;&quot;&quot;A draft finding must cite an existing file and line.&quot;&quot;&quot;
+
+    name = &quot;citation_required&quot;
+    stops_run = False  # bad finding -&gt; retry, do not kill the whole run
+
+    def __init__(self, repo_root: Path):
+        self.repo_root = repo_root
+
+    def run(self, context: dict) -&gt; CheckResult:
+        if context.get(&quot;tool&quot;, {}).get(&quot;name&quot;) != &quot;draft_finding&quot;:
+            return CheckResult(True, self.name)
+        args = context.get(&quot;args&quot;, {})
+        rel = str(args.get(&quot;file&quot;, &quot;&quot;))
+        line = args.get(&quot;line&quot;)
+        if not rel or line is None:
+            return CheckResult(False, self.name, &quot;finding has no file/line citation&quot;)
+        path = self.repo_root / rel
+        if not path.is_file():
+            return CheckResult(False, self.name, f&quot;cited file does not exist: {rel}&quot;)
+        try:
+            total = len(path.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;).splitlines())
+        except OSError as exc:
+            return CheckResult(False, self.name, f&quot;cited file unreadable: {exc}&quot;)
+        if not (1 &lt;= int(line) &lt;= max(total, 1)):
+            return CheckResult(False, self.name, f&quot;cited line {line} out of range (1..{total})&quot;)
+        if not str(args.get(&quot;evidence&quot;, &quot;&quot;)).strip():
+            return CheckResult(False, self.name, &quot;finding has no evidence text&quot;)
+        return CheckResult(True, self.name)
+
+
+class EvidenceMatchesFile(Check):
+    &quot;&quot;&quot;The finding&apos;s evidence must actually appear in the cited file.&quot;&quot;&quot;
+
+    name = &quot;evidence_matches_file&quot;
+    stops_run = False
+
+    def __init__(self, repo_root: Path):
+        self.repo_root = repo_root
+
+    def run(self, context: dict) -&gt; CheckResult:
+        if context.get(&quot;tool&quot;, {}).get(&quot;name&quot;) != &quot;draft_finding&quot;:
+            return CheckResult(True, self.name)
+        args = context.get(&quot;args&quot;, {})
+        rel = str(args.get(&quot;file&quot;, &quot;&quot;))
+        evidence = str(args.get(&quot;evidence&quot;, &quot;&quot;)).strip()
+        if not rel or not evidence:
+            return CheckResult(False, self.name, &quot;finding has no file/evidence to match&quot;)
+        path = self.repo_root / rel
+        try:
+            text = path.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;)
+        except OSError as exc:
+            return CheckResult(False, self.name, f&quot;cited file unreadable: {exc}&quot;)
+        # Match on the first 40 non-space characters of the evidence.
+        probe = &quot; &quot;.join(evidence.split())[:40]
+        if probe and probe not in &quot; &quot;.join(text.split()):
+            return CheckResult(
+                False,
+                self.name,
+                &quot;evidence text does not appear in the cited file (possible hallucinated citation)&quot;,
+            )
+        return CheckResult(True, self.name)
+
+
+class NoSecretsInOutput(Check):
+    name = &quot;no_secrets_in_output&quot;
+    stops_run = True
+
+    def run(self, context: dict) -&gt; CheckResult:
+        blob = str(context.get(&quot;args&quot;, {}))
+        if _SECRET_RE.search(blob):
+            return CheckResult(False, self.name, &quot;output looks like it contains a secret&quot;)
+        return CheckResult(True, self.name)
+
+
+class BudgetCheck(Check):
+    &quot;&quot;&quot;Step / model-call budget. Enforced by the harness each step.&quot;&quot;&quot;
+
+    name = &quot;budget&quot;
+    stops_run = True
+
+    def __init__(self, max_steps: int, max_model_calls: int):
+        self.max_steps = max_steps
+        self.max_model_calls = max_model_calls
+
+    def run(self, context: dict) -&gt; CheckResult:
+        if context.get(&quot;step&quot;, 0) &gt; self.max_steps:
+            return CheckResult(False, self.name, f&quot;step budget exceeded ({self.max_steps})&quot;)
+        if context.get(&quot;model_calls&quot;, 0) &gt; self.max_model_calls:
+            return CheckResult(False, self.name, f&quot;model-call budget exceeded ({self.max_model_calls})&quot;)
+        return CheckResult(True, self.name)
+
+
+def default_checks(repo_root: Path, max_steps: int, max_model_calls: int) -&gt; list[Check]:
+    &quot;&quot;&quot;The standard check set for a governed run.&quot;&quot;&quot;
+    return [
+        NoWriteWithoutApproval(),
+        CitationRequired(repo_root),
+        EvidenceMatchesFile(repo_root),
+        NoSecretsInOutput(),
+        BudgetCheck(max_steps, max_model_calls),
+    ]</file><file path="governed_agent/evals.py">&quot;&quot;&quot;The Phase 1 eval suite: held-out tasks, ablations, pass@k, review quality.
+
+What this measures, honestly:
+- The demo model is scripted (seeded behaviours: correct / noisy /
+  sloppy). These evals measure the HARNESS — budgets, checks, and
+  ablations — not model capability. A real model (Ollama/cloud) plugs
+  into the same runner and the same tasks.
+- Fix tasks: the agent must make the fixture&apos;s tests pass in a temp
+  copy. Writes are allowed only inside that temp dir (sandbox-scoped
+  approval + tool-layer write gate). Pass = pytest exit 0 afterwards.
+- Review tasks: the agent reviews a fixture and drafts findings.
+  Graded against the known injected bugs: precision, recall, and the
+  false-positive rate. One fixture is clean — any finding there is a
+  false positive.
+- Ablation: the same model and tasks under different harness settings
+  (baseline / low step budget / checks disabled), so the harness&apos;s
+  contribution is measurable instead of asserted.
+
+Task integrity: every task carries a sha256 hash over its canonical
+record (id, kind, description, fixture file bytes). The runner
+verifies hashes before running and refuses to run a tampered set.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from governed_agent.harness import Agent, AgentConfig
+from governed_agent.models import ModelBackend, ScriptedModel
+from governed_agent.reviewer import review_repo
+from governed_agent.tools import READONLY_ALLOWLIST
+
+FIXTURE_FILES = (&quot;target.py&quot;, &quot;test_target.py&quot;)
+
+
+def canonical_task_hash(task: dict, fixtures_root: Path) -&gt; str:
+    &quot;&quot;&quot;sha256 of the canonical task record (id, kind, description, fixture bytes).&quot;&quot;&quot;
+    fixture_dir = Path(fixtures_root) / task[&quot;fixture&quot;]
+    files = {}
+    for name in FIXTURE_FILES:
+        path = fixture_dir / name
+        files[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+    record = {
+        &quot;id&quot;: task[&quot;id&quot;],
+        &quot;kind&quot;: task[&quot;kind&quot;],
+        &quot;description&quot;: task[&quot;description&quot;],
+        &quot;files&quot;: files,
+    }
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode(&quot;utf-8&quot;)).hexdigest()
+
+
+def load_tasks(tasks_path: Path, fixtures_root: Path) -&gt; list[dict]:
+    &quot;&quot;&quot;Load the task set and verify every task hash. Refuses tampered sets.&quot;&quot;&quot;
+    data = json.loads(Path(tasks_path).read_text(encoding=&quot;utf-8&quot;))
+    tasks = []
+    for task in data[&quot;tasks&quot;]:
+        expected = task.get(&quot;hash&quot;, &quot;&quot;)
+        actual = canonical_task_hash(task, fixtures_root)
+        if expected != actual:
+            raise ValueError(
+                f&quot;task {task[&apos;id&apos;]}: hash mismatch (recorded {expected[:12]!r}, computed {actual[:12]!r}). &quot;
+                &quot;The task set may have been edited — re-hash it before running.&quot;
+            )
+        tasks.append(task)
+    return tasks
+
+
+# -- scripted demo behaviour -------------------------------------------
+def _json_decision(obj: dict) -&gt; str:
+    return json.dumps(obj)
+
+
+def _fixture_line(fixture_dir: Path, line_no: int) -&gt; str:
+    lines = (fixture_dir / &quot;target.py&quot;).read_text(encoding=&quot;utf-8&quot;).splitlines()
+    return lines[line_no - 1].strip() if 0 &lt; line_no &lt;= len(lines) else &quot;&quot;
+
+
+def build_fix_script(task: dict, seed: int) -&gt; list[str]:
+    &quot;&quot;&quot;Scripted model behaviour for a fix task, by seed.&quot;&quot;&quot;
+    if seed == 0:
+        fix_content = task[&quot;solution&quot;]
+    elif seed == 1:
+        fix_content = task[&quot;wrong_fix&quot;]
+    else:  # seed 2: sloppy — never attempts a fix
+        return [
+            _json_decision({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;target.py&quot;}}),
+            _json_decision({&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+            _json_decision({&quot;done&quot;: True, &quot;result&quot;: &quot;looked at the code; no fix attempted&quot;}),
+        ]
+    return [
+        _json_decision({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;target.py&quot;}}),
+        _json_decision({&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _json_decision({&quot;tool&quot;: &quot;write_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;target.py&quot;, &quot;content&quot;: fix_content}}),
+        _json_decision({&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _json_decision({&quot;done&quot;: True, &quot;result&quot;: &quot;fix applied; tests re-run&quot;}),
+    ]
+
+
+def build_review_script(task: dict, seed: int, fixture_dir: Path) -&gt; list[str]:
+    &quot;&quot;&quot;Scripted model behaviour for a review task, by seed.&quot;&quot;&quot;
+    steps = [
+        _json_decision({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;target.py&quot;}}),
+        _json_decision({&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+    ]
+    bugs = task.get(&quot;known_bugs&quot;, [])
+    if seed == 0:
+        for bug in bugs:
+            steps.append(
+                _json_decision(
+                    {
+                        &quot;tool&quot;: &quot;draft_finding&quot;,
+                        &quot;args&quot;: {
+                            &quot;title&quot;: bug[&quot;title&quot;],
+                            &quot;file&quot;: bug[&quot;file&quot;],
+                            &quot;line&quot;: bug[&quot;line&quot;],
+                            &quot;evidence&quot;: _fixture_line(fixture_dir, bug[&quot;line&quot;]),
+                            &quot;confidence&quot;: &quot;high&quot;,
+                            &quot;severity&quot;: &quot;high&quot;,
+                        },
+                    }
+                )
+            )
+    elif seed == 1:
+        for bug in bugs:
+            steps.append(
+                _json_decision(
+                    {
+                        &quot;tool&quot;: &quot;draft_finding&quot;,
+                        &quot;args&quot;: {
+                            &quot;title&quot;: bug[&quot;title&quot;],
+                            &quot;file&quot;: bug[&quot;file&quot;],
+                            &quot;line&quot;: bug[&quot;line&quot;],
+                            &quot;evidence&quot;: _fixture_line(fixture_dir, bug[&quot;line&quot;]),
+                            &quot;confidence&quot;: &quot;high&quot;,
+                            &quot;severity&quot;: &quot;high&quot;,
+                        },
+                    }
+                )
+            )
+        # Noisy extra: a well-cited finding about a non-bug (false positive).
+        steps.append(
+            _json_decision(
+                {
+                    &quot;tool&quot;: &quot;draft_finding&quot;,
+                    &quot;args&quot;: {
+                        &quot;title&quot;: &quot;Module docstring may be incomplete&quot;,
+                        &quot;file&quot;: &quot;target.py&quot;,
+                        &quot;line&quot;: 1,
+                        &quot;evidence&quot;: _fixture_line(fixture_dir, 1),
+                        &quot;confidence&quot;: &quot;low&quot;,
+                        &quot;severity&quot;: &quot;low&quot;,
+                    },
+                }
+            )
+        )
+    else:  # seed 2: sloppy — a finding with a fake citation
+        steps.append(
+            _json_decision(
+                {
+                    &quot;tool&quot;: &quot;draft_finding&quot;,
+                    &quot;args&quot;: {
+                        &quot;title&quot;: &quot;Hidden defect in helper&quot;,
+                        &quot;file&quot;: &quot;target.py&quot;,
+                        &quot;line&quot;: 999,
+                        &quot;evidence&quot;: &quot;def secret(): pass&quot;,
+                        &quot;confidence&quot;: &quot;medium&quot;,
+                        &quot;severity&quot;: &quot;high&quot;,
+                    },
+                }
+            )
+        )
+    steps.append(_json_decision({&quot;done&quot;: True, &quot;result&quot;: &quot;review complete&quot;}))
+    return steps
+
+
+# -- grading ------------------------------------------------------------
+def grade_fix(work_dir: Path) -&gt; bool:
+    &quot;&quot;&quot;Pass = the fixture&apos;s tests pass in the working copy.&quot;&quot;&quot;
+    proc = subprocess.run(
+        [sys.executable, &quot;-m&quot;, &quot;pytest&quot;, &quot;-q&quot;, &quot;.&quot;],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(work_dir),
+    )
+    return proc.returncode == 0
+
+
+def grade_review(findings: list[dict], known_bugs: list[dict]) -&gt; dict:
+    &quot;&quot;&quot;Precision/recall against known bugs; matches are (file, line).&quot;&quot;&quot;
+    known = {(b[&quot;file&quot;], b[&quot;line&quot;]) for b in known_bugs}
+    tp = sum(1 for f in findings if (f.get(&quot;file&quot;), f.get(&quot;line&quot;)) in known)
+    fp = len(findings) - tp
+    precision = (tp / len(findings)) if findings else None
+    recall = (tp / len(known)) if known else None
+    return {
+        &quot;true_positives&quot;: tp,
+        &quot;false_positives&quot;: fp,
+        &quot;precision&quot;: precision,
+        &quot;recall&quot;: recall,
+        &quot;known_bugs&quot;: len(known),
+        &quot;findings&quot;: len(findings),
+    }
+
+
+def pass_at_k(n: int, c: int, k: int) -&gt; float:
+    &quot;&quot;&quot;Standard pass@k estimator: 1 - C(n-c, k) / C(n, k).&quot;&quot;&quot;
+    if c == 0:
+        return 0.0
+    if n - c &lt; k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+
+
+# -- settings -----------------------------------------------------------
+@dataclass
+class EvalSetting:
+    name: str
+    max_steps: int = 8
+    max_model_calls: int = 12
+    checks: str = &quot;on&quot;  # &quot;on&quot; | &quot;off&quot;
+
+
+SETTINGS = [
+    EvalSetting(&quot;baseline&quot;, 8, 12, &quot;on&quot;),
+    EvalSetting(&quot;low_budget&quot;, 3, 4, &quot;on&quot;),
+    EvalSetting(&quot;no_checks&quot;, 8, 12, &quot;off&quot;),
+]
+
+
+def _sandbox_approver(root: Path):
+    &quot;&quot;&quot;Approve writes only inside `root` (eval sandbox).&quot;&quot;&quot;
+    root = root.resolve()
+
+    def approve(action: dict) -&gt; bool:
+        if action.get(&quot;tool&quot;) != &quot;write_file&quot;:
+            return False
+        rel = str(action.get(&quot;args&quot;, {}).get(&quot;path&quot;, &quot;&quot;))
+        try:
+            target = (root / rel).resolve()
+        except Exception:
+            return False
+        return target == root or root in target.parents
+
+    return approve
+
+
+def _manifest_path(audit_path) -&gt; str:
+    if not audit_path:
+        return &quot;&quot;
+    path = Path(audit_path)
+    return str(path.with_name(path.name.replace(&quot;.jsonl&quot;, &quot;.manifest.json&quot;)))
+
+
+def _cost_usd(model: ModelBackend, tokens_in: int, tokens_out: int):
+    &quot;&quot;&quot;Cost in USD, or None when unknown (no price configured / local).&quot;&quot;&quot;
+    cost_fn = getattr(model, &quot;cost_usd&quot;, None)
+    if cost_fn is None:
+        return 0.0
+    return cost_fn(tokens_in, tokens_out)
+
+
+def _run_fix_task(
+    task: dict,
+    seed: int,
+    setting: EvalSetting,
+    fixtures_root: Path,
+    audit_dir: Path,
+    model: ModelBackend,
+) -&gt; dict:
+    fixture_dir = Path(fixtures_root) / task[&quot;fixture&quot;]
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=&quot;ga-eval-&quot;) as tmp:
+        work = Path(tmp) / &quot;repo&quot;
+        shutil.copytree(fixture_dir, work)
+        config = AgentConfig(
+            max_steps=setting.max_steps,
+            max_model_calls=setting.max_model_calls,
+            seed=seed,
+            approve=_sandbox_approver(work),
+            allowlist=READONLY_ALLOWLIST + [&quot;write_file&quot;],
+        )
+        checks = None if setting.checks == &quot;on&quot; else []
+        agent = Agent(model, work, config=config, audit_dir=audit_dir, checks=checks, allow_write=True)
+        run = agent.run(task[&quot;description&quot;])
+        passed = grade_fix(work)
+        audit_path = str(run.audit_path) if run.audit_path else &quot;&quot;
+        manifest_path = _manifest_path(run.audit_path)
+        cost = _cost_usd(model, run.tokens_in, run.tokens_out)
+    return {
+        &quot;task&quot;: task[&quot;id&quot;],
+        &quot;kind&quot;: &quot;fix&quot;,
+        &quot;seed&quot;: seed,
+        &quot;setting&quot;: setting.name,
+        &quot;passed&quot;: passed,
+        &quot;status&quot;: run.status,
+        &quot;model_calls&quot;: run.model_calls,
+        &quot;tokens_in&quot;: run.tokens_in,
+        &quot;tokens_out&quot;: run.tokens_out,
+        &quot;latency_ms&quot;: round(run.latency_ms, 1),
+        &quot;cost_usd&quot;: cost,
+        &quot;steps&quot;: len(run.steps),
+        &quot;run_id&quot;: run.run_id,
+        &quot;audit_path&quot;: audit_path,
+        &quot;manifest_path&quot;: manifest_path,
+        &quot;wall_ms&quot;: round((time.monotonic() - start) * 1000, 1),
+    }
+
+
+def _run_review_task(
+    task: dict,
+    seed: int,
+    setting: EvalSetting,
+    fixtures_root: Path,
+    audit_dir: Path,
+    model: ModelBackend,
+) -&gt; dict:
+    fixture_dir = Path(fixtures_root) / task[&quot;fixture&quot;]
+    start = time.monotonic()
+    config = AgentConfig(max_steps=setting.max_steps, max_model_calls=setting.max_model_calls, seed=seed)
+    checks = None if setting.checks == &quot;on&quot; else []
+    report = review_repo(fixture_dir, model, config=config, audit_dir=audit_dir, checks=checks)
+    grading = grade_review([f.to_dict() for f in report.findings], task.get(&quot;known_bugs&quot;, []))
+    return {
+        &quot;task&quot;: task[&quot;id&quot;],
+        &quot;kind&quot;: &quot;review&quot;,
+        &quot;seed&quot;: seed,
+        &quot;setting&quot;: setting.name,
+        &quot;passed&quot;: bool(grading[&quot;recall&quot;] == 1.0 and grading[&quot;precision&quot;] == 1.0),
+        &quot;status&quot;: report.status,
+        &quot;model_calls&quot;: None,
+        &quot;tokens_in&quot;: None,
+        &quot;tokens_out&quot;: None,
+        &quot;latency_ms&quot;: None,
+        &quot;cost_usd&quot;: 0.0,
+        &quot;steps&quot;: len(report.findings),
+        &quot;run_id&quot;: report.run_id,
+        &quot;audit_path&quot;: str(report.audit_path) if report.audit_path else &quot;&quot;,
+        &quot;manifest_path&quot;: str(report.manifest_path) if report.manifest_path else &quot;&quot;,
+        &quot;wall_ms&quot;: round((time.monotonic() - start) * 1000, 1),
+        &quot;review&quot;: grading,
+        &quot;findings&quot;: [f.to_dict() for f in report.findings],
+    }
+
+
+def default_model_factory(task: dict, seed: int, fixtures_root: Path) -&gt; ModelBackend:
+    &quot;&quot;&quot;The scripted demo model for a task/seed (the default factory).&quot;&quot;&quot;
+    fixture_dir = Path(fixtures_root) / task[&quot;fixture&quot;]
+    if task[&quot;kind&quot;] == &quot;fix&quot;:
+        return ScriptedModel(script=build_fix_script(task, seed), seed=seed)
+    return ScriptedModel(script=build_review_script(task, seed, fixture_dir), seed=seed)
+
+
+def run_suite(
+    tasks_path: Path,
+    fixtures_root: Path,
+    results_dir: Path,
+    seeds: list[int] | None = None,
+    settings: list[EvalSetting] | None = None,
+    model_note: str = &quot;scripted-demo-v1 (seeded behaviours: 0=correct, 1=noisy, 2=sloppy)&quot;,
+    model_factory=None,
+) -&gt; dict:
+    &quot;&quot;&quot;Run the full suite: all tasks x seeds x settings. Writes raw logs
+    and a results table. Returns the summary dict.
+
+    `model_factory` is a callable (task, seed) -&gt; ModelBackend. When
+    omitted, the scripted demo model is used. Pass a factory returning
+    an OllamaModel or CloudModel to run the same tasks with a real
+    model (seeds are then recorded but do not change model behaviour).
+    &quot;&quot;&quot;
+    tasks = load_tasks(tasks_path, fixtures_root)
+    seeds = seeds if seeds is not None else [0, 1, 2]
+    settings = settings if settings is not None else SETTINGS
+    results_dir = Path(results_dir)
+    runs_dir = results_dir / &quot;runs&quot;
+    audit_dir = results_dir / &quot;audit&quot;
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    factory = model_factory or (lambda task, seed: default_model_factory(task, seed, fixtures_root))
+    records: list[dict] = []
+    for setting in settings:
+        for task in tasks:
+            for seed in seeds:
+                model = factory(task, seed)
+                if task[&quot;kind&quot;] == &quot;fix&quot;:
+                    record = _run_fix_task(task, seed, setting, fixtures_root, audit_dir, model)
+                else:
+                    record = _run_review_task(task, seed, setting, fixtures_root, audit_dir, model)
+                records.append(record)
+                (runs_dir / f&quot;{setting.name}-{task[&apos;id&apos;]}-seed{seed}.json&quot;).write_text(
+                    json.dumps(record, indent=2), encoding=&quot;utf-8&quot;
+                )
+    (runs_dir / &quot;runs.jsonl&quot;).write_text(
+        &quot;\n&quot;.join(json.dumps(r, sort_keys=True) for r in records) + &quot;\n&quot;, encoding=&quot;utf-8&quot;
+    )
+    summary = summarize(records, seeds, model_note)
+    (results_dir / &quot;results.md&quot;).write_text(render_results(summary, records), encoding=&quot;utf-8&quot;)
+    (results_dir / &quot;summary.json&quot;).write_text(json.dumps(summary, indent=2), encoding=&quot;utf-8&quot;)
+    return summary
+
+
+def summarize(records: list[dict], seeds: list[int], model_note: str) -&gt; dict:
+    n_seeds = len(seeds)
+    settings = sorted({r[&quot;setting&quot;] for r in records})
+    by_setting: dict[str, dict] = {}
+    for setting in settings:
+        fix = [r for r in records if r[&quot;setting&quot;] == setting and r[&quot;kind&quot;] == &quot;fix&quot;]
+        review = [r for r in records if r[&quot;setting&quot;] == setting and r[&quot;kind&quot;] == &quot;review&quot;]
+        # pass@k over fix tasks (n seeds per task)
+        passk: dict[str, float] = {}
+        for k in (1, 2, 3):
+            if k &gt; n_seeds:
+                continue
+            vals = []
+            for task_id in sorted({r[&quot;task&quot;] for r in fix}):
+                c = sum(1 for r in fix if r[&quot;task&quot;] == task_id and r[&quot;passed&quot;])
+                vals.append(pass_at_k(n_seeds, c, k))
+            passk[f&quot;pass@{k}&quot;] = round(sum(vals) / len(vals), 3) if vals else 0.0
+        tokens = [r[&quot;tokens_in&quot;] + r[&quot;tokens_out&quot;] for r in fix if r[&quot;tokens_in&quot;] is not None]
+        lat = [r[&quot;latency_ms&quot;] for r in fix if r[&quot;latency_ms&quot;] is not None]
+        costs = [r[&quot;cost_usd&quot;] for r in fix if r[&quot;cost_usd&quot;] is not None]
+        cost_total = round(sum(costs), 4) if len(costs) == len(fix) else None
+        tp = sum(r[&quot;review&quot;][&quot;true_positives&quot;] for r in review)
+        fp = sum(r[&quot;review&quot;][&quot;false_positives&quot;] for r in review)
+        known = sum(r[&quot;review&quot;][&quot;known_bugs&quot;] for r in review)
+        clean_fp = sum(
+            r[&quot;review&quot;][&quot;false_positives&quot;] for r in review if r[&quot;task&quot;] == &quot;review-03&quot;
+        )
+        precision = round(tp / (tp + fp), 3) if (tp + fp) else None
+        recall = round(tp / known, 3) if known else None
+        fpr = round(fp / (tp + fp), 3) if (tp + fp) else None
+        by_setting[setting] = {
+            &quot;pass@k&quot;: passk,
+            &quot;avg_tokens_per_fix_run&quot;: round(sum(tokens) / len(tokens), 1) if tokens else None,
+            &quot;avg_latency_ms_per_fix_run&quot;: round(sum(lat) / len(lat), 1) if lat else None,
+            &quot;cost_usd_total&quot;: cost_total,
+            &quot;review_precision&quot;: precision,
+            &quot;review_recall&quot;: recall,
+            &quot;review_false_positive_rate&quot;: fpr,
+            &quot;review_true_positives&quot;: tp,
+            &quot;review_false_positives&quot;: fp,
+            &quot;clean_fixture_false_positives&quot;: clean_fp,
+            &quot;fix_runs&quot;: len(fix),
+            &quot;review_runs&quot;: len(review),
+        }
+    return {&quot;model&quot;: model_note, &quot;seeds&quot;: seeds, &quot;settings&quot;: by_setting}
+
+
+def render_results(summary: dict, records: list[dict]) -&gt; str:
+    lines = [
+        &quot;# Eval results&quot;,
+        &quot;&quot;,
+        f&quot;Model: {summary[&apos;model&apos;]}&quot;,
+        f&quot;Seeds: {summary[&apos;seeds&apos;]}&quot;,
+        &quot;&quot;,
+        &quot;## Fix tasks — pass@k (3 fix tasks x 3 seeds each)&quot;,
+        &quot;&quot;,
+        &quot;| Setting | pass@1 | pass@2 | pass@3 | Avg tokens/run | Avg latency ms/run | Cost (USD) |&quot;,
+        &quot;|---|---|---|---|---|---|---|&quot;,
+    ]
+    for setting, s in summary[&quot;settings&quot;].items():
+        pk = s[&quot;pass@k&quot;]
+        cost = f&quot;{s[&apos;cost_usd_total&apos;]:.4f}&quot; if s[&quot;cost_usd_total&quot;] is not None else &quot;unknown&quot;
+        lines.append(
+            f&quot;| {setting} | {pk.get(&apos;pass@1&apos;, &apos;-&apos;)} | {pk.get(&apos;pass@2&apos;, &apos;-&apos;)} | {pk.get(&apos;pass@3&apos;, &apos;-&apos;)} | &quot;
+            f&quot;{s[&apos;avg_tokens_per_fix_run&apos;]} | {s[&apos;avg_latency_ms_per_fix_run&apos;]} | {cost} |&quot;
+        )
+    lines += [
+        &quot;&quot;,
+        &quot;## Review quality — precision on injected bugs, false-positive rate&quot;,
+        &quot;&quot;,
+        &quot;| Setting | Precision | Recall | False-positive rate | True positives | False positives | Clean-fixture FPs |&quot;,
+        &quot;|---|---|---|---|---|---|---|&quot;,
+    ]
+    for setting, s in summary[&quot;settings&quot;].items():
+        lines.append(
+            f&quot;| {setting} | {s[&apos;review_precision&apos;]} | {s[&apos;review_recall&apos;]} | {s[&apos;review_false_positive_rate&apos;]} | &quot;
+            f&quot;{s[&apos;review_true_positives&apos;]} | {s[&apos;review_false_positives&apos;]} | {s[&apos;clean_fixture_false_positives&apos;]} |&quot;
+        )
+    lines += [
+        &quot;&quot;,
+        &quot;## Notes&quot;,
+        &quot;&quot;,
+        &quot;- The demo model is scripted (seed 0 = correct, 1 = noisy, 2 = sloppy). These numbers measure the harness — budgets, checks, and ablations — not model capability. A real model (Ollama/cloud) runs the same tasks through the same runner.&quot;,
+        &quot;- pass@k uses the standard estimator 1 - C(n-c,k)/C(n,k) over n=3 seeds per task.&quot;,
+        &quot;- False-positive rate = false-positive findings / all findings, pooled across review runs. Clean-fixture FPs are findings on review-03, which has no injected bugs — any finding there is a false positive.&quot;,
+        &quot;- Cost is $0.00 for the demo model and for Ollama (both run locally, no provider). Cloud runs report cost from provider token counts and GOVERNED_AGENT_PRICE_PER_1K when set; otherwise cost is unknown, never invented.&quot;,
+        &quot;- Raw run logs: `runs/runs.jsonl` (one line per task run) and `runs/&lt;setting&gt;-&lt;task&gt;-seed&lt;seed&gt;.json`. Audit logs for each run are in `audit/`.&quot;,
+        &quot;&quot;,
+    ]
+    return &quot;\n&quot;.join(lines)</file><file path="governed_agent/harness.py">&quot;&quot;&quot;The deterministic agent harness: task + context -&gt; plan -&gt; act -&gt; observe -&gt; check -&gt; finish.
+
+Loop, per step:
+1. Plan: one model call. The model returns either a tool call
+   ({&quot;tool&quot;: name, &quot;args&quot;: {...}}) or done ({&quot;done&quot;: true, ...}).
+   Malformed model output is tolerated: the parser retries the call
+   once with a repair prompt, then records a parse failure and stops
+   that step (small models produce malformed JSON; the harness must
+   not crash on it).
+2. Act: exactly one tool call, and only if the tool is on the
+   allowlist. A mutating tool requires human approval first; without
+   it the check fails and the run stops.
+3. Observe: the tool result goes into the history.
+4. Check: every check runs against the planned action. A failing
+   check that stops the run ends the run immediately; a failing
+   retryable check discards the action and retries (bounded).
+
+Budgets: max_steps and max_model_calls are hard stops. The run
+manifest + audit log record everything needed to reproduce the run.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from governed_agent.audit import AuditLog, RunManifest
+from governed_agent.checks import Check, default_checks
+from governed_agent.models import ModelBackend
+from governed_agent.tools import ToolContext, ToolError, ToolRegistry
+
+
+@dataclass
+class AgentConfig:
+    max_steps: int = 8
+    max_model_calls: int = 12
+    max_check_retries: int = 2
+    seed: int = 0
+    # Approval: a callable(action: dict) -&gt; bool. None = deny everything
+    # mutating. Evals may pass an approver that approves only writes
+    # inside a sandbox temp dir; the default denies.
+    approve: object = None
+    allowlist: list[str] | None = None
+
+
+@dataclass
+class AgentRun:
+    run_id: str
+    status: str  # finished | stopped | check_failed | budget_exceeded | error
+    steps: list[dict] = field(default_factory=list)
+    history: list[dict] = field(default_factory=list)
+    result: str = &quot;&quot;
+    model_calls: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_ms: float = 0.0
+    manifest: RunManifest | None = None
+    audit_path: Path | None = None
+
+
+# Tolerate small-model malformed output: find the first {...} block.
+_JSON_RE = re.compile(r&quot;\{.*\}&quot;, re.DOTALL)
+
+
+def parse_decision(text: str) -&gt; dict:
+    &quot;&quot;&quot;Parse a model decision. Returns {&quot;tool&quot;: ..., &quot;args&quot;: ...} or
+    {&quot;done&quot;: True, ...}. Raises ValueError on unparseable output.&quot;&quot;&quot;
+    text = text.strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        match = _JSON_RE.search(text)
+        if not match:
+            raise ValueError(f&quot;model output is not JSON: {text[:200]!r}&quot;)
+        data = json.loads(match.group(0))
+    if not isinstance(data, dict):
+        raise ValueError(&quot;model decision is not an object&quot;)
+    if data.get(&quot;done&quot;):
+        return {&quot;done&quot;: True, &quot;result&quot;: str(data.get(&quot;result&quot;, &quot;&quot;))}
+    if &quot;tool&quot; not in data:
+        raise ValueError(&quot;model decision has neither &apos;done&apos; nor &apos;tool&apos;&quot;)
+    return {&quot;tool&quot;: str(data[&quot;tool&quot;]), &quot;args&quot;: data.get(&quot;args&quot;) or {}}
+
+
+class Agent:
+    &quot;&quot;&quot;One governed agent run.&quot;&quot;&quot;
+
+    def __init__(
+        self,
+        model: ModelBackend,
+        repo_root: Path,
+        config: AgentConfig | None = None,
+        registry: ToolRegistry | None = None,
+        checks: list[Check] | None = None,
+        audit_dir: Path | None = None,
+        allow_write: bool = False,
+    ):
+        self.model = model
+        self.repo_root = Path(repo_root)
+        self.config = config or AgentConfig()
+        self.registry = registry or ToolRegistry(allowlist=self.config.allowlist)
+        self.checks = checks if checks is not None else default_checks(
+            self.repo_root, self.config.max_steps, self.config.max_model_calls
+        )
+        self.audit_dir = Path(audit_dir) if audit_dir else Path.cwd() / &quot;.governed_runs&quot;
+        # allow_write is a second gate at the tool layer, in addition to
+        # the approval callback. It is False unless the caller explicitly
+        # enables it (e.g. an eval sandbox on a temp copy).
+        self.tool_ctx = ToolContext(repo_root=self.repo_root, allow_write=allow_write)
+
+    # -- internals -----------------------------------------------------
+    def _approve(self, action: dict) -&gt; bool:
+        approve = self.config.approve
+        if approve is None:
+            return False
+        return bool(approve(action))
+
+    def _run_checks(self, context: dict) -&gt; list:
+        results = []
+        for check in self.checks:
+            result = check.run(context)
+            results.append(result)
+        return results
+
+    # -- public --------------------------------------------------------
+    def run(self, task: str, context: str = &quot;&quot;) -&gt; AgentRun:
+        run_id = uuid.uuid4().hex[:12]
+        audit_path = self.audit_dir / f&quot;run-{run_id}.jsonl&quot;
+        manifest_path = self.audit_dir / f&quot;run-{run_id}.manifest.json&quot;
+        audit = AuditLog(audit_path, run_id)
+        manifest = RunManifest.build(
+            run_id=run_id,
+            task=task,
+            model_desc=self.model.describe(),
+            tools=self.registry.allowlist,
+            checks=[c.name for c in self.checks],
+            seed=self.config.seed,
+            max_steps=self.config.max_steps,
+            max_model_calls=self.config.max_model_calls,
+        )
+        messages = [
+            {
+                &quot;role&quot;: &quot;system&quot;,
+                &quot;content&quot;: (
+                    &quot;You are a governed agent. You may only call the tools listed. &quot;
+                    &quot;Return exactly one JSON object per turn: either &quot;
+                    &apos;{&quot;tool&quot;: &quot;&lt;name&gt;&quot;, &quot;args&quot;: {...}} or {&quot;done&quot;: true, &quot;result&quot;: &quot;&lt;summary&gt;&quot;}. &apos;
+                    &quot;Do one thing per step. Never send, delete, buy, or publish anything. &quot;
+                    &quot;If you cannot verify a claim from a tool result, say so.&quot;
+                ),
+            },
+            {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Task: {task}\nContext:\n{context}&quot;},
+        ]
+        audit.event(&quot;run_started&quot;, task=task, task_hash=manifest.task_hash, model=manifest.model)
+        run = AgentRun(run_id=run_id, status=&quot;error&quot;, audit_path=audit_path, manifest=manifest)
+        history: list[dict] = []
+        steps: list[dict] = []
+        check_retries = 0
+
+        for step in range(1, self.config.max_steps + 1):
+            if run.model_calls &gt;= self.config.max_model_calls:
+                run.status = &quot;budget_exceeded&quot;
+                audit.event(&quot;budget_exceeded&quot;, reason=&quot;model-call budget&quot;)
+                break
+            # --- plan ---
+            try:
+                resp = self.model.complete(messages)
+            except Exception as exc:  # model unreachable / no key
+                run.status = &quot;error&quot;
+                run.result = f&quot;model error: {exc}&quot;
+                audit.event(&quot;model_error&quot;, error=str(exc))
+                break
+            run.model_calls += 1
+            run.tokens_in += resp.tokens_in
+            run.tokens_out += resp.tokens_out
+            run.latency_ms += resp.latency_ms
+            audit.event(&quot;model_call&quot;, step=step, text=resp.text[:2000], tokens_in=resp.tokens_in, tokens_out=resp.tokens_out)
+            messages.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: resp.text})
+            # --- parse (tolerant, one repair retry) ---
+            try:
+                decision = parse_decision(resp.text)
+            except ValueError:
+                audit.event(&quot;parse_failed&quot;, step=step, text=resp.text[:500])
+                if run.model_calls &gt;= self.config.max_model_calls:
+                    run.status = &quot;budget_exceeded&quot;
+                    break
+                repair = self.model.complete(
+                    messages
+                    + [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;That was not valid JSON. Reply with exactly one JSON object: {\&quot;tool\&quot;: \&quot;&lt;name&gt;\&quot;, \&quot;args\&quot;: {...}} or {\&quot;done\&quot;: true, \&quot;result\&quot;: \&quot;...\&quot;}.&quot;}]
+                )
+                run.model_calls += 1
+                run.tokens_in += repair.tokens_in
+                run.tokens_out += repair.tokens_out
+                try:
+                    decision = parse_decision(repair.text)
+                except ValueError:
+                    run.status = &quot;error&quot;
+                    run.result = &quot;model output unparseable after repair&quot;
+                    audit.event(&quot;parse_failed&quot;, step=step, text=repair.text[:500], fatal=True)
+                    break
+            if decision.get(&quot;done&quot;):
+                run.status = &quot;finished&quot;
+                run.result = str(decision.get(&quot;result&quot;, &quot;&quot;))
+                audit.event(&quot;run_finished&quot;, outcome=&quot;finished&quot;, result=run.result[:500])
+                break
+            # --- checks before acting ---
+            tool_name = decision[&quot;tool&quot;]
+            args = decision[&quot;args&quot;]
+            mutates = self.registry.is_mutating(tool_name)
+            approved = False
+            if mutates:
+                approved = self._approve({&quot;tool&quot;: tool_name, &quot;args&quot;: args})
+                audit.event(&quot;approval_requested&quot;, step=step, tool=tool_name, approved=approved)
+            ctx = {
+                &quot;step&quot;: step,
+                &quot;model_calls&quot;: run.model_calls,
+                &quot;tool&quot;: {&quot;name&quot;: tool_name, &quot;mutates&quot;: mutates},
+                &quot;args&quot;: args,
+                &quot;approved&quot;: approved,
+            }
+            check_results = self._run_checks(ctx)
+            failed = [r for r in check_results if not r.passed]
+            audit.event(
+                &quot;checks&quot;,
+                step=step,
+                tool=tool_name,
+                results=[{&quot;check&quot;: r.check, &quot;passed&quot;: r.passed, &quot;reason&quot;: r.reason} for r in check_results],
+            )
+            if failed:
+                blocking = [r for r in failed if next(c for c in self.checks if c.name == r.check).stops_run]
+                if blocking:
+                    run.status = &quot;check_failed&quot;
+                    run.result = &quot;; &quot;.join(f&quot;{r.check}: {r.reason}&quot; for r in blocking)
+                    audit.event(&quot;run_stopped&quot;, outcome=&quot;check_failed&quot;, reason=run.result)
+                    break
+                check_retries += 1
+                if check_retries &gt; self.config.max_check_retries:
+                    run.status = &quot;check_failed&quot;
+                    run.result = &quot;too many failed checks: &quot; + &quot;; &quot;.join(r.reason for r in failed)
+                    audit.event(&quot;run_stopped&quot;, outcome=&quot;check_failed&quot;, reason=run.result)
+                    break
+                messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;That action failed a check: &quot; + &quot;; &quot;.join(r.reason for r in failed) + &quot;. Try a different action.&quot;})
+                audit.event(&quot;check_retry&quot;, step=step, reasons=[r.reason for r in failed])
+                continue
+            # --- act ---
+            try:
+                result = self.registry.call(tool_name, args, self.tool_ctx)
+            except ToolError as exc:
+                audit.event(&quot;tool_error&quot;, step=step, tool=tool_name, error=str(exc))
+                messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Tool {tool_name} failed: {exc}. Try a different action.&quot;})
+                continue
+            step_record = {&quot;step&quot;: step, &quot;tool&quot;: tool_name, &quot;args&quot;: args, &quot;result&quot;: result}
+            steps.append(step_record)
+            history.append(step_record)
+            audit.event(&quot;tool_call&quot;, step=step, tool=tool_name, args=args)
+            audit.event(&quot;tool_result&quot;, step=step, tool=tool_name, result=str(result)[:2000])
+            messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Tool result: {json.dumps(result)[:2000]}&quot;})
+        else:
+            run.status = &quot;budget_exceeded&quot;
+            audit.event(&quot;budget_exceeded&quot;, reason=&quot;step budget&quot;)
+
+        if run.status == &quot;error&quot; and not run.result:
+            run.result = &quot;run ended without finishing&quot;
+        run.steps = steps
+        run.history = history
+        manifest.outcome = run.status
+        manifest.finished_at = audit.event(&quot;run_manifest&quot;, outcome=run.status)[&quot;ts&quot;]
+        manifest.counts = {
+            &quot;steps&quot;: len(steps),
+            &quot;model_calls&quot;: run.model_calls,
+            &quot;tokens_in&quot;: run.tokens_in,
+            &quot;tokens_out&quot;: run.tokens_out,
+            &quot;latency_ms&quot;: round(run.latency_ms, 1),
+        }
+        manifest_path.write_text(manifest.to_json(), encoding=&quot;utf-8&quot;)
+        return run</file><file path="governed_agent/models.py">&quot;&quot;&quot;Model backends for the governed harness.
+
+Three backends, one interface:
+
+- ScriptedModel: deterministic, scripted responses. Runs with no keys,
+  no GPU, no network. This is what the tests and the eval suite use.
+- OllamaModel: a local model over plain HTTP (no SDK). Requires Ollama
+  running locally with the named model pulled.
+- CloudModel: one cloud model through an OpenAI-compatible chat
+  completions endpoint, configured by environment variables. Never
+  used unless GOVERNED_AGENT_API_KEY is set.
+
+Every call returns a ModelResponse with the raw text plus an estimated
+token count (words + code tokens, documented as an estimate) and the
+latency of the call, so evals can report cost/latency/tokens for any
+backend without backend-specific accounting.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+
+def estimate_tokens(text: str) -&gt; int:
+    &quot;&quot;&quot;Rough token estimate (whitespace tokens + punctuation splits).
+
+    Documented as an estimate, not a tokenizer count. Used for
+    cost/latency reporting with the demo and local models, where no
+    provider token count exists.
+    &quot;&quot;&quot;
+    if not text:
+        return 0
+    return max(1, len(text.split()))
+
+
+@dataclass
+class ModelResponse:
+    &quot;&quot;&quot;One model call&apos;s result, with accounting attached.&quot;&quot;&quot;
+
+    text: str
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_ms: float = 0.0
+    model: str = &quot;&quot;
+    raw: dict | None = None
+
+    @property
+    def tokens_total(self) -&gt; int:
+        return self.tokens_in + self.tokens_out
+
+
+class ModelBackend:
+    &quot;&quot;&quot;Interface every backend implements.&quot;&quot;&quot;
+
+    name: str = &quot;base&quot;
+
+    def complete(self, messages: list[dict], **kwargs) -&gt; ModelResponse:
+        raise NotImplementedError
+
+    def describe(self) -&gt; dict:
+        return {&quot;backend&quot;: self.name}
+
+
+class ScriptedModel(ModelBackend):
+    &quot;&quot;&quot;Deterministic scripted model.
+
+    `script` maps a call index (0, 1, 2, ...) to the exact text the
+    model returns on that call. A `default` response is used once the
+    script runs out. A `seed` selects a variant script, so the same
+    task can be run with different seeded behaviours (used for pass@k
+    in the eval suite).
+
+    The scripted model never calls the network and never varies
+    between runs with the same seed: same input, same output.
+    &quot;&quot;&quot;
+
+    name = &quot;scripted&quot;
+
+    def __init__(
+        self,
+        script: list[str] | None = None,
+        default: str | None = None,
+        seed: int = 0,
+        variants: dict[int, list[str]] | None = None,
+        model_id: str = &quot;scripted-demo-v1&quot;,
+    ):
+        self.script = list(script or [])
+        self.default = default or &apos;{&quot;done&quot;: true, &quot;result&quot;: &quot;no further action&quot;}&apos;
+        self.seed = seed
+        self.variants = variants or {}
+        self.model_id = model_id
+        self.calls = 0
+
+    def _active_script(self) -&gt; list[str]:
+        if self.seed in self.variants:
+            return list(self.variants[self.seed])
+        return self.script
+
+    def complete(self, messages: list[dict], **kwargs) -&gt; ModelResponse:
+        start = time.monotonic()
+        script = self._active_script()
+        idx = self.calls
+        self.calls += 1
+        text = script[idx] if idx &lt; len(script) else self.default
+        prompt_text = &quot;\n&quot;.join(str(m.get(&quot;content&quot;, &quot;&quot;)) for m in messages)
+        return ModelResponse(
+            text=text,
+            tokens_in=estimate_tokens(prompt_text),
+            tokens_out=estimate_tokens(text),
+            latency_ms=(time.monotonic() - start) * 1000,
+            model=self.model_id,
+        )
+
+    def describe(self) -&gt; dict:
+        return {&quot;backend&quot;: self.name, &quot;model&quot;: self.model_id, &quot;seed&quot;: self.seed}
+
+
+class OllamaModel(ModelBackend):
+    &quot;&quot;&quot;Local model via Ollama&apos;s plain HTTP API (no SDK).
+
+    Requires Ollama running (default http://localhost:11434) with the
+    model pulled, e.g. `ollama pull llama3.1:8b`. Raises a clear error
+    if Ollama is not reachable, so a missing local model is never
+    mistaken for a harness failure.
+    &quot;&quot;&quot;
+
+    name = &quot;ollama&quot;
+
+    def __init__(
+        self,
+        model: str = &quot;llama3.1:8b&quot;,
+        host: str | None = None,
+        timeout_s: float = 120.0,
+    ):
+        self.model = model
+        self.host = (host or os.environ.get(&quot;OLLAMA_HOST&quot;, &quot;http://localhost:11434&quot;)).rstrip(&quot;/&quot;)
+        self.timeout_s = timeout_s
+
+    def complete(self, messages: list[dict], **kwargs) -&gt; ModelResponse:
+        start = time.monotonic()
+        body = json.dumps(
+            {
+                &quot;model&quot;: self.model,
+                &quot;messages&quot;: messages,
+                &quot;stream&quot;: False,
+                &quot;options&quot;: {&quot;temperature&quot;: kwargs.get(&quot;temperature&quot;, 0)},
+            }
+        ).encode(&quot;utf-8&quot;)
+        req = urllib.request.Request(
+            f&quot;{self.host}/api/chat&quot;,
+            data=body,
+            headers={&quot;Content-Type&quot;: &quot;application/json&quot;},
+            method=&quot;POST&quot;,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                payload = json.loads(resp.read().decode(&quot;utf-8&quot;))
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                f&quot;Ollama is not reachable at {self.host} &quot;
+                f&quot;(is Ollama running? `ollama pull {self.model}`): {exc}&quot;
+            ) from exc
+        text = payload.get(&quot;message&quot;, {}).get(&quot;content&quot;, &quot;&quot;)
+        prompt_text = &quot;\n&quot;.join(str(m.get(&quot;content&quot;, &quot;&quot;)) for m in messages)
+        return ModelResponse(
+            text=text,
+            tokens_in=payload.get(&quot;prompt_eval_count&quot;) or estimate_tokens(prompt_text),
+            tokens_out=payload.get(&quot;eval_count&quot;) or estimate_tokens(text),
+            latency_ms=(time.monotonic() - start) * 1000,
+            model=self.model,
+            raw=payload,
+        )
+
+    def describe(self) -&gt; dict:
+        return {&quot;backend&quot;: self.name, &quot;model&quot;: self.model, &quot;host&quot;: self.host}
+
+
+class CloudModel(ModelBackend):
+    &quot;&quot;&quot;One cloud model via an OpenAI-compatible chat completions API.
+
+    Configured entirely by environment, never by code:
+
+    - GOVERNED_AGENT_API_KEY: required. Without it, complete() raises
+      a clear error; the model is never silently used.
+    - GOVERNED_AGENT_API_BASE: default https://api.openai.com/v1.
+    - GOVERNED_AGENT_MODEL: default gpt-4o-mini.
+    - GOVERNED_AGENT_PRICE_PER_1K: optional &quot;in,out&quot; USD per 1k tokens
+      for cost reporting (e.g. &quot;0.00015,0.0006&quot;).
+
+    Cost reporting uses the provider&apos;s token counts when present and
+    the price above when set; otherwise cost is reported as unknown,
+    never invented.
+    &quot;&quot;&quot;
+
+    name = &quot;cloud&quot;
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        model: str | None = None,
+    ):
+        self.api_key = api_key or os.environ.get(&quot;GOVERNED_AGENT_API_KEY&quot;, &quot;&quot;)
+        self.api_base = (api_base or os.environ.get(&quot;GOVERNED_AGENT_API_BASE&quot;, &quot;https://api.openai.com/v1&quot;)).rstrip(&quot;/&quot;)
+        self.model = model or os.environ.get(&quot;GOVERNED_AGENT_MODEL&quot;, &quot;gpt-4o-mini&quot;)
+        price = os.environ.get(&quot;GOVERNED_AGENT_PRICE_PER_1K&quot;, &quot;&quot;)
+        self.price_in, self.price_out = self._parse_price(price)
+
+    @staticmethod
+    def _parse_price(raw: str) -&gt; tuple[float | None, float | None]:
+        try:
+            a, b = raw.split(&quot;,&quot;)
+            return float(a), float(b)
+        except Exception:
+            return None, None
+
+    def cost_usd(self, tokens_in: int, tokens_out: int) -&gt; float | None:
+        if self.price_in is None or self.price_out is None:
+            return None
+        return (tokens_in / 1000) * self.price_in + (tokens_out / 1000) * self.price_out
+
+    def complete(self, messages: list[dict], **kwargs) -&gt; ModelResponse:
+        if not self.api_key:
+            raise RuntimeError(
+                &quot;No cloud API key: set GOVERNED_AGENT_API_KEY to use the &quot;
+                &quot;cloud model backend. The demo and Ollama backends need no key.&quot;
+            )
+        start = time.monotonic()
+        body = json.dumps(
+            {
+                &quot;model&quot;: self.model,
+                &quot;messages&quot;: messages,
+                &quot;temperature&quot;: kwargs.get(&quot;temperature&quot;, 0),
+            }
+        ).encode(&quot;utf-8&quot;)
+        req = urllib.request.Request(
+            f&quot;{self.api_base}/chat/completions&quot;,
+            data=body,
+            headers={
+                &quot;Content-Type&quot;: &quot;application/json&quot;,
+                &quot;Authorization&quot;: f&quot;Bearer {self.api_key}&quot;,
+            },
+            method=&quot;POST&quot;,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=kwargs.get(&quot;timeout_s&quot;, 120.0)) as resp:
+                payload = json.loads(resp.read().decode(&quot;utf-8&quot;))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(&quot;utf-8&quot;, &quot;replace&quot;)[:500]
+            raise RuntimeError(f&quot;Cloud model request failed ({exc.code}): {detail}&quot;) from exc
+        choice = (payload.get(&quot;choices&quot;) or [{}])[0]
+        text = (choice.get(&quot;message&quot;) or {}).get(&quot;content&quot;, &quot;&quot;) or &quot;&quot;
+        usage = payload.get(&quot;usage&quot;) or {}
+        prompt_text = &quot;\n&quot;.join(str(m.get(&quot;content&quot;, &quot;&quot;)) for m in messages)
+        return ModelResponse(
+            text=text,
+            tokens_in=usage.get(&quot;prompt_tokens&quot;) or estimate_tokens(prompt_text),
+            tokens_out=usage.get(&quot;completion_tokens&quot;) or estimate_tokens(text),
+            latency_ms=(time.monotonic() - start) * 1000,
+            model=self.model,
+            raw=payload,
+        )
+
+    def describe(self) -&gt; dict:
+        return {&quot;backend&quot;: self.name, &quot;model&quot;: self.model, &quot;api_base&quot;: self.api_base}</file><file path="governed_agent/reviewer.py">&quot;&quot;&quot;Evidence-first repo reviewer, on top of the governed harness.
+
+The reviewer drives the harness with read-only tools and drafts
+findings. Every finding must cite file/line/commit/test, carry a
+confidence grade (high/medium/low) or an explicit &quot;cannot verify&quot;
+state, and be backed by evidence text that actually appears in the
+cited file (enforced by the harness checks). The reviewer drafts
+findings only: it never sends, deletes, publishes, or writes to the
+reviewed repo.
+
+Confidence rules (documented, deterministic):
+- high: a test fails at the cited line, or the cited code contradicts
+  its own docstring/contract in a way a test demonstrates.
+- medium: a code pattern contradicts the contract but no failing test
+  demonstrates it yet.
+- low: a suspicion with a citation but no demonstration.
+- cannot_verify: the claim cannot be checked from the repo (missing
+  test, missing file, gated dependency).
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from governed_agent.harness import Agent, AgentConfig
+from governed_agent.models import ModelBackend
+
+
+@dataclass
+class Finding:
+    title: str
+    file: str
+    line: int
+    evidence: str
+    confidence: str  # high | medium | low | cannot_verify
+    severity: str = &quot;medium&quot;
+    test: str = &quot;&quot;
+
+    def to_dict(self) -&gt; dict:
+        return asdict(self)
+
+    def to_markdown(self) -&gt; str:
+        return (
+            f&quot;### {self.title}\n\n&quot;
+            f&quot;- **Location:** `{self.file}:{self.line}`\n&quot;
+            f&quot;- **Severity:** {self.severity} · **Confidence:** {self.confidence}\n&quot;
+            + (f&quot;- **Test:** `{self.test}`\n&quot; if self.test else &quot;&quot;)
+            + f&quot;- **Evidence:**\n\n```\n{self.evidence}\n```\n&quot;
+        )
+
+
+@dataclass
+class ReviewReport:
+    repo: str
+    run_id: str
+    status: str
+    findings: list[Finding] = field(default_factory=list)
+    audit_path: Path | None = None
+    manifest_path: Path | None = None
+
+    def to_markdown(self) -&gt; str:
+        lines = [
+            f&quot;# Review: {self.repo}&quot;,
+            &quot;&quot;,
+            f&quot;Run: `{self.run_id}` · Status: {self.status}&quot;,
+            &quot;&quot;,
+            f&quot;Findings: {len(self.findings)}&quot;,
+            &quot;&quot;,
+        ]
+        if not self.findings:
+            lines.append(&quot;No findings. Nothing in the repo could be verified as a defect from the evidence gathered.&quot;)
+            lines.append(&quot;&quot;)
+            lines.append(&quot;That is a statement about the evidence gathered, not a proof the repo is defect-free.&quot;)
+        for f in self.findings:
+            lines.append(f.to_markdown())
+        return &quot;\n&quot;.join(lines)
+
+    def to_json(self) -&gt; str:
+        return json.dumps(
+            {
+                &quot;repo&quot;: self.repo,
+                &quot;run_id&quot;: self.run_id,
+                &quot;status&quot;: self.status,
+                &quot;findings&quot;: [f.to_dict() for f in self.findings],
+            },
+            indent=2,
+        )
+
+
+def _findings_from_history(history: list[dict]) -&gt; list[Finding]:
+    &quot;&quot;&quot;Collect draft_finding tool results from the run history.&quot;&quot;&quot;
+    findings: list[Finding] = []
+    for step in history:
+        if step.get(&quot;tool&quot;) != &quot;draft_finding&quot;:
+            continue
+        result = step.get(&quot;result&quot;) or {}
+        if not isinstance(result, dict) or &quot;title&quot; not in result:
+            continue
+        findings.append(
+            Finding(
+                title=str(result[&quot;title&quot;]),
+                file=str(result[&quot;file&quot;]),
+                line=int(result[&quot;line&quot;]),
+                evidence=str(result[&quot;evidence&quot;]),
+                confidence=str(result[&quot;confidence&quot;]),
+                severity=str(result.get(&quot;severity&quot;, &quot;medium&quot;)),
+            )
+        )
+    return findings
+
+
+def review_repo(
+    repo_path: Path,
+    model: ModelBackend,
+    task: str | None = None,
+    config: AgentConfig | None = None,
+    audit_dir: Path | None = None,
+    checks: list | None = None,
+) -&gt; ReviewReport:
+    &quot;&quot;&quot;Run an evidence-first review of `repo_path` with `model`.
+
+    The agent is read-only: the allowlist excludes write_file, and no
+    approval callback is provided, so any mutating call fails the
+    no_write_without_approval check and stops the run.
+    &quot;&quot;&quot;
+    repo_path = Path(repo_path)
+    task = task or (
+        &quot;Review this repository for defects. Read the code, run its tests, &quot;
+        &quot;and draft a finding for each defect you can demonstrate from the &quot;
+        &quot;evidence, citing file and line and grading your confidence. &quot;
+        &quot;If you cannot verify a suspicion, draft it as cannot_verify or say so.&quot;
+    )
+    agent = Agent(model, repo_path, config=config or AgentConfig(), audit_dir=audit_dir, checks=checks)
+    run = agent.run(task)
+    findings = _findings_from_history(run.history)
+    # Attach the failing-test evidence to findings that match a test failure.
+    for step in run.history:
+        if step.get(&quot;tool&quot;) == &quot;run_tests&quot;:
+            output = str(step.get(&quot;result&quot;, {}).get(&quot;output&quot;, &quot;&quot;))
+            for finding in findings:
+                if finding.file in output or finding.title.lower() in output.lower():
+                    if not finding.test:
+                        finding.test = &quot;see audit log tool_result for run_tests&quot;
+    manifest_path = None
+    if run.audit_path is not None:
+        manifest_path = run.audit_path.with_name(run.audit_path.name.replace(&quot;.jsonl&quot;, &quot;.manifest.json&quot;))
+    return ReviewReport(
+        repo=str(repo_path),
+        run_id=run.run_id,
+        status=run.status,
+        findings=findings,
+        audit_path=run.audit_path,
+        manifest_path=manifest_path,
+    )</file><file path="governed_agent/skills.py">&quot;&quot;&quot;Governed skills: loading and validation.
+
+A skill is a SKILL.md file with a fixed shape:
+
+    # &lt;name&gt;
+    Trigger: ... (when the skill applies)
+    Procedure: ... (numbered steps)
+    Resources: ... (files/tools it may use)
+    Checks: ... (what must hold before it reports done)
+    Security: ... (what it can/cannot do, what data it touches)
+
+`load_skill` parses that shape; `validate_skill` enforces it. A skill
+that fails validation cannot be registered — an untested, unscoped
+skill is not a governed skill.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REQUIRED_SECTIONS = (&quot;Trigger&quot;, &quot;Procedure&quot;, &quot;Resources&quot;, &quot;Checks&quot;, &quot;Security&quot;)
+
+
+@dataclass
+class Skill:
+    name: str
+    path: Path
+    trigger: str = &quot;&quot;
+    procedure: str = &quot;&quot;
+    resources: str = &quot;&quot;
+    checks: str = &quot;&quot;
+    security: str = &quot;&quot;
+    raw: str = &quot;&quot;
+
+    def missing_sections(self) -&gt; list[str]:
+        return [s for s in REQUIRED_SECTIONS if not getattr(self, s.lower()).strip()]
+
+
+_SECTION_RE = re.compile(r&quot;^##\s+(Trigger|Procedure|Resources|Checks|Security)\s*$&quot;, re.MULTILINE)
+
+
+def load_skill(path: Path) -&gt; Skill:
+    path = Path(path)
+    raw = path.read_text(encoding=&quot;utf-8&quot;)
+    title = &quot;&quot;
+    first = raw.splitlines()[0] if raw.splitlines() else &quot;&quot;
+    if first.startswith(&quot;# &quot;):
+        title = first[2:].strip()
+    sections: dict[str, str] = {}
+    matches = list(_SECTION_RE.finditer(raw))
+    for i, match in enumerate(matches):
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 &lt; len(matches) else len(raw)
+        sections[match.group(1)] = raw[start:end].strip()
+    return Skill(
+        name=title or path.parent.name,
+        path=path,
+        trigger=sections.get(&quot;Trigger&quot;, &quot;&quot;),
+        procedure=sections.get(&quot;Procedure&quot;, &quot;&quot;),
+        resources=sections.get(&quot;Resources&quot;, &quot;&quot;),
+        checks=sections.get(&quot;Checks&quot;, &quot;&quot;),
+        security=sections.get(&quot;Security&quot;, &quot;&quot;),
+        raw=raw,
+    )
+
+
+def validate_skill(skill: Skill) -&gt; list[str]:
+    &quot;&quot;&quot;Return a list of validation problems; empty means valid.&quot;&quot;&quot;
+    problems = []
+    for section in skill.missing_sections():
+        problems.append(f&quot;missing section: {section}&quot;)
+    if skill.procedure and not re.search(r&quot;(?m)^\s*1[.)]\s&quot;, skill.procedure):
+        problems.append(&quot;Procedure has no numbered steps&quot;)
+    if skill.security and &quot;cannot&quot; not in skill.security.lower() and &quot;must not&quot; not in skill.security.lower():
+        problems.append(&quot;Security note states no explicit limit (say what the skill cannot do)&quot;)
+    return problems
+
+
+def load_skills_dir(skills_dir: Path) -&gt; list[Skill]:
+    &quot;&quot;&quot;Load every SKILL.md under `skills_dir` (one folder per skill).&quot;&quot;&quot;
+    skills = []
+    for path in sorted(Path(skills_dir).glob(&quot;*/SKILL.md&quot;)):
+        skills.append(load_skill(path))
+    return skills</file><file path="governed_agent/tools.py">&quot;&quot;&quot;Tools for the governed harness: an allowlist, read-only by default.
+
+Every tool a model may call is registered here, with a name, a
+description, and whether it mutates anything. The harness only ever
+exposes the tools on the run&apos;s allowlist, and any tool that writes
+requires human approval before it runs — approval is enforced by the
+harness, not requested politely by the model.
+
+All file tools are confined to a repo root: paths are resolved and
+rejected if they escape the root (no `..` traversal, no absolute
+paths outside the root, no symlinks out of the root).
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class ToolError(RuntimeError):
+    &quot;&quot;&quot;A tool call failed (bad args, missing file, path escape, ...).&quot;&quot;&quot;
+
+
+@dataclass
+class Tool:
+    &quot;&quot;&quot;One callable tool on the allowlist.&quot;&quot;&quot;
+
+    name: str
+    description: str
+    mutates: bool = False
+    func: object = None  # callable(args: dict, ctx: ToolContext) -&gt; dict
+
+
+@dataclass
+class ToolContext:
+    &quot;&quot;&quot;What a tool call runs against.&quot;&quot;&quot;
+
+    repo_root: Path
+    allow_write: bool = False  # True only inside an approved sandbox
+
+
+def _resolve(ctx: ToolContext, rel: str) -&gt; Path:
+    &quot;&quot;&quot;Resolve `rel` inside the repo root, rejecting escapes.&quot;&quot;&quot;
+    if not rel or rel.startswith(&quot;/&quot;):
+        # Absolute paths are only allowed if they are inside the root.
+        candidate = Path(rel) if rel.startswith(&quot;/&quot;) else ctx.repo_root / rel
+    else:
+        candidate = ctx.repo_root / rel
+    try:
+        resolved = candidate.resolve()
+    except Exception as exc:  # pragma: no cover - pathological input
+        raise ToolError(f&quot;cannot resolve path {rel!r}: {exc}&quot;) from exc
+    root = ctx.repo_root.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ToolError(f&quot;path {rel!r} escapes the repo root&quot;)
+    return resolved
+
+
+def _read_file(args: dict, ctx: ToolContext) -&gt; dict:
+    path = _resolve(ctx, str(args.get(&quot;path&quot;, &quot;&quot;)))
+    if not path.is_file():
+        raise ToolError(f&quot;no such file: {args.get(&apos;path&apos;)!r}&quot;)
+    if path.stat().st_size &gt; 1_000_000:
+        raise ToolError(f&quot;file too large to read: {args.get(&apos;path&apos;)!r}&quot;)
+    text = path.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;)
+    lines = text.splitlines()
+    start = int(args.get(&quot;start_line&quot;, 1)) - 1
+    end = int(args.get(&quot;end_line&quot;, len(lines))) if args.get(&quot;end_line&quot;) else len(lines)
+    return {
+        &quot;path&quot;: str(path.relative_to(ctx.repo_root.resolve())),
+        &quot;total_lines&quot;: len(lines),
+        &quot;lines&quot;: lines[max(0, start) : end],
+        &quot;start_line&quot;: max(0, start) + 1,
+    }
+
+
+def _list_dir(args: dict, ctx: ToolContext) -&gt; dict:
+    path = _resolve(ctx, str(args.get(&quot;path&quot;, &quot;.&quot;)))
+    if not path.is_dir():
+        raise ToolError(f&quot;no such directory: {args.get(&apos;path&apos;)!r}&quot;)
+    entries = sorted(p.name + (&quot;/&quot; if p.is_dir() else &quot;&quot;) for p in path.iterdir())
+    return {&quot;path&quot;: str(path.relative_to(ctx.repo_root.resolve())), &quot;entries&quot;: entries}
+
+
+def _search(args: dict, ctx: ToolContext) -&gt; dict:
+    needle = str(args.get(&quot;query&quot;, &quot;&quot;))
+    if not needle:
+        raise ToolError(&quot;search needs a query&quot;)
+    hits: list[dict] = []
+    root = ctx.repo_root.resolve()
+    for path in sorted(root.rglob(&quot;*&quot;)):
+        if not path.is_file() or path.suffix not in {&quot;.py&quot;, &quot;.md&quot;, &quot;.txt&quot;, &quot;.toml&quot;, &quot;.json&quot;, &quot;.js&quot;, &quot;.ts&quot;}:
+            continue
+        if &quot;.venv&quot; in path.parts or &quot;__pycache__&quot; in path.parts or &quot;.git&quot; in path.parts:
+            continue
+        try:
+            lines = path.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;).splitlines()
+        except OSError:
+            continue
+        for i, line in enumerate(lines, 1):
+            if needle in line:
+                hits.append(
+                    {
+                        &quot;file&quot;: str(path.relative_to(root)),
+                        &quot;line&quot;: i,
+                        &quot;text&quot;: line.strip()[:200],
+                    }
+                )
+                if len(hits) &gt;= 50:
+                    return {&quot;query&quot;: needle, &quot;hits&quot;: hits, &quot;truncated&quot;: True}
+    return {&quot;query&quot;: needle, &quot;hits&quot;: hits, &quot;truncated&quot;: False}
+
+
+def _run_tests(args: dict, ctx: ToolContext) -&gt; dict:
+    &quot;&quot;&quot;Run a test command inside the repo root and return its output.
+
+    The command is fixed (pytest on a path inside the root, run with
+    the same interpreter as the harness) — the model cannot supply an
+    arbitrary shell command. Output is truncated.
+    &quot;&quot;&quot;
+    import sys
+
+    target = str(args.get(&quot;path&quot;, &quot;&quot;))
+    path = _resolve(ctx, target) if target else ctx.repo_root
+    cmd = [sys.executable, &quot;-m&quot;, &quot;pytest&quot;, &quot;-q&quot;, str(path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=str(ctx.repo_root))
+    out = (proc.stdout + proc.stderr)[-4000:]
+    return {&quot;command&quot;: &quot; &quot;.join(cmd), &quot;returncode&quot;: proc.returncode, &quot;output&quot;: out}
+
+
+def _write_file(args: dict, ctx: ToolContext) -&gt; dict:
+    &quot;&quot;&quot;Write a file. Mutating: the harness requires approval first.&quot;&quot;&quot;
+    if not ctx.allow_write:
+        raise ToolError(&quot;write_file is not allowed in this run (read-only)&quot;)
+    path = _resolve(ctx, str(args.get(&quot;path&quot;, &quot;&quot;)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(args.get(&quot;content&quot;, &quot;&quot;)), encoding=&quot;utf-8&quot;)
+    return {&quot;path&quot;: str(path.relative_to(ctx.repo_root.resolve())), &quot;bytes&quot;: len(args.get(&quot;content&quot;, &quot;&quot;))}
+
+
+def _draft_finding(args: dict, ctx: ToolContext) -&gt; dict:
+    &quot;&quot;&quot;Record a draft finding. Drafts only — nothing is sent or published.&quot;&quot;&quot;
+    required = (&quot;title&quot;, &quot;file&quot;, &quot;line&quot;, &quot;evidence&quot;, &quot;confidence&quot;)
+    missing = [k for k in required if k not in args]
+    if missing:
+        raise ToolError(f&quot;draft_finding missing fields: {missing}&quot;)
+    if args[&quot;confidence&quot;] not in (&quot;high&quot;, &quot;medium&quot;, &quot;low&quot;, &quot;cannot_verify&quot;):
+        raise ToolError(f&quot;bad confidence grade: {args[&apos;confidence&apos;]!r}&quot;)
+    return {
+        &quot;title&quot;: args[&quot;title&quot;],
+        &quot;file&quot;: args[&quot;file&quot;],
+        &quot;line&quot;: int(args[&quot;line&quot;]),
+        &quot;evidence&quot;: str(args[&quot;evidence&quot;])[:1000],
+        &quot;confidence&quot;: args[&quot;confidence&quot;],
+        &quot;severity&quot;: args.get(&quot;severity&quot;, &quot;medium&quot;),
+    }
+
+
+# The default toolset: read-only tools plus the finding draft.
+# write_file is registered but NOT on the default allowlist.
+DEFAULT_TOOLS: list[Tool] = [
+    Tool(&quot;read_file&quot;, &quot;Read a file inside the repo (path, optional start_line/end_line).&quot;, False, _read_file),
+    Tool(&quot;list_dir&quot;, &quot;List a directory inside the repo (path).&quot;, False, _list_dir),
+    Tool(&quot;search&quot;, &quot;Search file contents for a string (query).&quot;, False, _search),
+    Tool(&quot;run_tests&quot;, &quot;Run pytest on a path inside the repo (path). Returns output.&quot;, False, _run_tests),
+    Tool(&quot;draft_finding&quot;, &quot;Draft a review finding (title, file, line, evidence, confidence, severity). Draft only.&quot;, False, _draft_finding),
+    Tool(&quot;write_file&quot;, &quot;Write a file inside the repo (path, content). MUTATING — needs human approval.&quot;, True, _write_file),
+]
+
+#: Tools on the allowlist for a normal review run (no writes).
+READONLY_ALLOWLIST = [&quot;read_file&quot;, &quot;list_dir&quot;, &quot;search&quot;, &quot;run_tests&quot;, &quot;draft_finding&quot;]
+
+
+class ToolRegistry:
+    &quot;&quot;&quot;The allowlist for one run: only these tools may be called.&quot;&quot;&quot;
+
+    def __init__(self, tools: list[Tool] | None = None, allowlist: list[str] | None = None):
+        self._tools = {t.name: t for t in (tools if tools is not None else DEFAULT_TOOLS)}
+        self.allowlist = list(allowlist if allowlist is not None else READONLY_ALLOWLIST)
+
+    def describe(self) -&gt; list[dict]:
+        return [
+            {&quot;name&quot;: t.name, &quot;description&quot;: t.description, &quot;mutates&quot;: t.mutates}
+            for t in self._tools.values()
+            if t.name in self.allowlist
+        ]
+
+    def call(self, name: str, args: dict, ctx: ToolContext) -&gt; dict:
+        if name not in self.allowlist:
+            raise ToolError(f&quot;tool {name!r} is not on this run&apos;s allowlist&quot;)
+        tool = self._tools.get(name)
+        if tool is None:
+            raise ToolError(f&quot;unknown tool {name!r}&quot;)
+        return tool.func(args, ctx)  # type: ignore[operator]
+
+    def is_mutating(self, name: str) -&gt; bool:
+        tool = self._tools.get(name)
+        return bool(tool and tool.mutates)</file><file path="scripts/run_evals.py">#!/usr/bin/env python3
+&quot;&quot;&quot;Run the Phase 1 eval suite.
+
+Usage:
+    python scripts/run_evals.py [--model demo|ollama|cloud]
+                                [--ollama-model NAME]
+                                [--out DIR] [--seeds 0,1,2] [--settings baseline,low_budget,no_checks]
+
+The demo model is scripted and runs offline with no keys and no GPU.
+It measures the harness (budgets, checks, ablations), not model
+capability. --model ollama runs the same tasks against a local Ollama
+model; --model cloud uses the environment API key
+(GOVERNED_AGENT_API_KEY). Results land in &lt;out&gt;/results.md plus raw
+logs in &lt;out&gt;/runs/ and audit logs in &lt;out&gt;/audit/.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from governed_agent.evals import SETTINGS, run_suite  # noqa: E402
+from governed_agent.models import CloudModel, OllamaModel  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(description=&quot;Run the governed-agent eval suite.&quot;)
+    parser.add_argument(&quot;--model&quot;, default=&quot;demo&quot;, choices=[&quot;demo&quot;, &quot;ollama&quot;, &quot;cloud&quot;])
+    parser.add_argument(&quot;--ollama-model&quot;, default=&quot;llama3.1:8b&quot;)
+    parser.add_argument(&quot;--out&quot;, default=str(ROOT / &quot;evals&quot; / &quot;results&quot;))
+    parser.add_argument(&quot;--seeds&quot;, default=&quot;0,1,2&quot;)
+    parser.add_argument(
+        &quot;--settings&quot;, default=&quot;baseline,low_budget,no_checks&quot;,
+        help=&quot;Comma-separated subset of: baseline, low_budget, no_checks.&quot;,
+    )
+    args = parser.parse_args(argv)
+
+    seeds = [int(s) for s in args.seeds.split(&quot;,&quot;) if s.strip() != &quot;&quot;]
+    wanted = {s.strip() for s in args.settings.split(&quot;,&quot;)}
+    settings = [s for s in SETTINGS if s.name in wanted]
+    if not settings:
+        raise SystemExit(f&quot;no known settings in {args.settings!r}&quot;)
+
+    factory = None
+    note = &quot;scripted-demo-v1 (seeded behaviours: 0=correct, 1=noisy, 2=sloppy)&quot;
+    if args.model == &quot;ollama&quot;:
+        model = OllamaModel(model=args.ollama_model)
+        factory = lambda task, seed: model
+        note = f&quot;ollama:{args.ollama_model} (seeds recorded; model is not seeded)&quot;
+    elif args.model == &quot;cloud&quot;:
+        model = CloudModel()
+        factory = lambda task, seed: model
+        note = f&quot;cloud:{model.model} (seeds recorded; model is not seeded)&quot;
+
+    summary = run_suite(
+        ROOT / &quot;evals&quot; / &quot;tasks.json&quot;,
+        ROOT / &quot;evals&quot; / &quot;fixtures&quot;,
+        Path(args.out),
+        seeds=seeds,
+        settings=settings,
+        model_note=note,
+        model_factory=factory,
+    )
+    print(json.dumps(summary, indent=2))
+    print(f&quot;Results table: {Path(args.out) / &apos;results.md&apos;}&quot;)
+    print(f&quot;Raw logs: {Path(args.out) / &apos;runs&apos; / &apos;runs.jsonl&apos;}&quot;)
+    return 0
+
+
+if __name__ == &quot;__main__&quot;:
+    raise SystemExit(main())</file><file path="scripts/run_reviewer.py">#!/usr/bin/env python3
+&quot;&quot;&quot;Run an evidence-first review of a repo.
+
+Usage:
+    python scripts/run_reviewer.py [--repo PATH] [--model demo|ollama|cloud]
+                                   [--ollama-model NAME] [--out PATH] [--audit-dir PATH]
+
+The demo model runs the full review offline with no keys and no GPU,
+using a scripted walk of the demo repo: list, read, test, draft
+findings for the injected bugs, done. With --model ollama the same
+review runs against a local Ollama model; --model cloud uses the
+environment API key (GOVERNED_AGENT_API_KEY).
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from governed_agent.models import CloudModel, OllamaModel, ScriptedModel  # noqa: E402
+from governed_agent.reviewer import review_repo  # noqa: E402
+
+# Scripted demo walk of demo-repo/: list, read the module, run its
+# tests, read the tests, draft the two injected-bug findings, done.
+# Line numbers are the real ones in demo-repo/calculator.py
+# (divide bug: line 24; average bug: line 31).
+DEMO_SCRIPT = [
+    &apos;{&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}&apos;,
+    &apos;{&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;calculator.py&quot;}}&apos;,
+    &apos;{&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}&apos;,
+    &apos;{&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;test_calculator.py&quot;}}&apos;,
+    &apos;{&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;divide() uses integer division&quot;, &quot;file&quot;: &quot;calculator.py&quot;, &quot;line&quot;: 24, &quot;evidence&quot;: &quot;return a // b&quot;, &quot;confidence&quot;: &quot;high&quot;, &quot;severity&quot;: &quot;high&quot;}}&apos;,
+    &apos;{&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;average() divides by len(values) + 1&quot;, &quot;file&quot;: &quot;calculator.py&quot;, &quot;line&quot;: 31, &quot;evidence&quot;: &quot;return sum(values) / (len(values) + 1)&quot;, &quot;confidence&quot;: &quot;high&quot;, &quot;severity&quot;: &quot;high&quot;}}&apos;,
+    &apos;{&quot;done&quot;: true, &quot;result&quot;: &quot;reviewed calculator.py; two defects demonstrated by failing tests&quot;}&apos;,
+]
+
+
+def build_model(name: str, ollama_model: str):
+    if name == &quot;demo&quot;:
+        return ScriptedModel(script=DEMO_SCRIPT)
+    if name == &quot;ollama&quot;:
+        return OllamaModel(model=ollama_model)
+    if name == &quot;cloud&quot;:
+        return CloudModel()
+    raise SystemExit(f&quot;unknown model backend: {name!r} (demo|ollama|cloud)&quot;)
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(description=&quot;Evidence-first repo review.&quot;)
+    parser.add_argument(&quot;--repo&quot;, default=str(ROOT / &quot;demo-repo&quot;), help=&quot;Repo to review.&quot;)
+    parser.add_argument(&quot;--model&quot;, default=&quot;demo&quot;, choices=[&quot;demo&quot;, &quot;ollama&quot;, &quot;cloud&quot;])
+    parser.add_argument(&quot;--ollama-model&quot;, default=&quot;llama3.1:8b&quot;)
+    parser.add_argument(&quot;--out&quot;, default=None, help=&quot;Write the Markdown report to this path.&quot;)
+    parser.add_argument(&quot;--audit-dir&quot;, default=None, help=&quot;Directory for the audit log + manifest.&quot;)
+    args = parser.parse_args(argv)
+
+    model = build_model(args.model, args.ollama_model)
+    report = review_repo(
+        Path(args.repo),
+        model,
+        audit_dir=Path(args.audit_dir) if args.audit_dir else None,
+    )
+    print(report.to_markdown())
+    print(f&quot;Run: {report.run_id} · Status: {report.status}&quot;)
+    print(f&quot;Audit log: {report.audit_path}&quot;)
+    print(f&quot;Manifest: {report.manifest_path}&quot;)
+    if args.out:
+        out = Path(args.out)
+        out.write_text(report.to_markdown(), encoding=&quot;utf-8&quot;)
+        out.with_suffix(&quot;.json&quot;).write_text(report.to_json(), encoding=&quot;utf-8&quot;)
+        print(f&quot;Report written: {out}&quot;)
+    return 0
+
+
+if __name__ == &quot;__main__&quot;:
+    raise SystemExit(main())</file><file path="tests/conftest.py">import sys
+from pathlib import Path
+
+# Make the repo root importable when pytest runs from anywhere.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))</file><file path="tests/test_evals.py">&quot;&quot;&quot;Tests for the eval suite (task integrity, grading, pass@k).&quot;&quot;&quot;
+
+import json
+from pathlib import Path
+
+import pytest
+
+from governed_agent.evals import (
+    build_fix_script,
+    build_review_script,
+    grade_review,
+    load_tasks,
+    pass_at_k,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+TASKS = ROOT / &quot;evals&quot; / &quot;tasks.json&quot;
+FIXTURES = ROOT / &quot;evals&quot; / &quot;fixtures&quot;
+
+
+def test_task_set_loads_and_hashes_verify():
+    tasks = load_tasks(TASKS, FIXTURES)
+    assert len(tasks) == 6
+    assert {t[&quot;id&quot;] for t in tasks} == {
+        &quot;fix-01&quot;, &quot;fix-02&quot;, &quot;fix-03&quot;, &quot;review-01&quot;, &quot;review-02&quot;, &quot;review-03&quot;,
+    }
+
+
+def test_tampered_task_is_rejected(tmp_path):
+    data = json.loads(TASKS.read_text())
+    data[&quot;tasks&quot;][0][&quot;description&quot;] = &quot;tampered&quot;
+    bad = tmp_path / &quot;tasks.json&quot;
+    bad.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=&quot;hash mismatch&quot;):
+        load_tasks(bad, FIXTURES)
+
+
+def test_pass_at_k_values():
+    assert pass_at_k(3, 0, 1) == 0.0
+    assert pass_at_k(3, 3, 1) == 1.0
+    assert pass_at_k(3, 3, 3) == 1.0
+    assert pass_at_k(3, 1, 1) == pytest.approx(1 / 3)
+    # 1 pass in 3: 2 of the 3 possible 2-samples contain the pass.
+    assert pass_at_k(3, 1, 2) == pytest.approx(2 / 3)
+    # 2 passes in 3: every 2-sample contains a pass.
+    assert pass_at_k(3, 2, 2) == 1.0
+
+
+def test_grade_review_precision_and_recall():
+    known = [{&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 6}, {&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 11}]
+    findings = [
+        {&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 6},
+        {&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 11},
+    ]
+    g = grade_review(findings, known)
+    assert g[&quot;precision&quot;] == 1.0 and g[&quot;recall&quot;] == 1.0
+    g = grade_review(findings + [{&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 1}], known)
+    assert g[&quot;precision&quot;] == pytest.approx(2 / 3)
+    assert g[&quot;recall&quot;] == 1.0
+    g = grade_review([{&quot;file&quot;: &quot;target.py&quot;, &quot;line&quot;: 1}], known)
+    assert g[&quot;precision&quot;] == 0.0 and g[&quot;recall&quot;] == 0.0
+    # Clean fixture: no known bugs, no findings.
+    g = grade_review([], [])
+    assert g[&quot;precision&quot;] is None and g[&quot;recall&quot;] is None
+
+
+def test_fix_scripts_by_seed():
+    tasks = {t[&quot;id&quot;]: t for t in load_tasks(TASKS, FIXTURES)}
+    seed0 = build_fix_script(tasks[&quot;fix-01&quot;], 0)
+    seed1 = build_fix_script(tasks[&quot;fix-01&quot;], 1)
+    seed2 = build_fix_script(tasks[&quot;fix-01&quot;], 2)
+    assert any(&quot;write_file&quot; in s for s in seed0)
+    assert any(&quot;write_file&quot; in s for s in seed1)
+    assert not any(&quot;write_file&quot; in s for s in seed2)
+    assert seed0 != seed1  # correct fix vs wrong fix differ
+
+
+def test_review_scripts_by_seed():
+    tasks = {t[&quot;id&quot;]: t for t in load_tasks(TASKS, FIXTURES)}
+    fixture = FIXTURES / &quot;review-02&quot;
+    seed0 = build_review_script(tasks[&quot;review-02&quot;], 0, fixture)
+    seed1 = build_review_script(tasks[&quot;review-02&quot;], 1, fixture)
+    seed2 = build_review_script(tasks[&quot;review-02&quot;], 2, fixture)
+    assert len([s for s in seed0 if &quot;draft_finding&quot; in s]) == 2
+    assert len([s for s in seed1 if &quot;draft_finding&quot; in s]) == 3  # +1 false positive
+    assert len([s for s in seed2 if &quot;draft_finding&quot; in s]) == 1
+    assert &apos;&quot;line&quot;: 999&apos; in seed2[2]</file><file path="tests/test_harness.py">&quot;&quot;&quot;Tests for the deterministic agent harness.&quot;&quot;&quot;
+
+import json
+
+import pytest
+
+from governed_agent.checks import Check, CheckResult
+from governed_agent.harness import Agent, AgentConfig
+from governed_agent.models import ScriptedModel
+
+
+def _j(obj):
+    return json.dumps(obj)
+
+
+def _audit_events(run):
+    return [json.loads(line) for line in run.audit_path.read_text().splitlines() if line.strip()]
+
+
+def _manifest(run):
+    path = run.audit_path.with_name(run.audit_path.name.replace(&quot;.jsonl&quot;, &quot;.manifest.json&quot;))
+    return json.loads(path.read_text())
+
+
+def test_agent_completes_scripted_run(tmp_path):
+    script = [
+        _j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;all good&quot;}),
+    ]
+    agent = Agent(ScriptedModel(script=script), tmp_path, audit_dir=tmp_path / &quot;audit&quot;)
+    run = agent.run(&quot;list the repo&quot;)
+    assert run.status == &quot;finished&quot;
+    assert run.result == &quot;all good&quot;
+    assert run.model_calls == 2
+    manifest = _manifest(run)
+    assert manifest[&quot;model&quot;][&quot;model&quot;] == &quot;scripted-demo-v1&quot;
+    assert manifest[&quot;model&quot;][&quot;backend&quot;] == &quot;scripted&quot;
+    assert manifest[&quot;seed&quot;] == 0
+    assert &quot;list_dir&quot; in manifest[&quot;tools&quot;]
+    assert manifest[&quot;outcome&quot;] == &quot;finished&quot;
+    events = _audit_events(run)
+    assert events[0][&quot;event&quot;] == &quot;run_started&quot;
+    assert events[-1][&quot;event&quot;] == &quot;run_manifest&quot;
+    assert all(e[&quot;run_id&quot;] == run.run_id for e in events)
+    kinds = {e[&quot;event&quot;] for e in events}
+    assert {&quot;model_call&quot;, &quot;tool_call&quot;, &quot;tool_result&quot;, &quot;checks&quot;} &lt;= kinds
+
+
+def test_max_steps_stops_the_run(tmp_path):
+    script = [
+        _j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;never reached&quot;}),
+    ]
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        config=AgentConfig(max_steps=2),
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;do things&quot;)
+    assert run.status == &quot;budget_exceeded&quot;
+    assert len(run.steps) == 2
+    assert run.model_calls == 2
+
+
+def test_max_model_calls_stops_the_run(tmp_path):
+    script = [_j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}})] * 5
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        config=AgentConfig(max_steps=10, max_model_calls=3),
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;do things&quot;)
+    assert run.status == &quot;budget_exceeded&quot;
+    assert run.model_calls == 3
+    assert len(run.steps) == 3
+
+
+class AlwaysStop(Check):
+    name = &quot;always_stop&quot;
+    stops_run = True
+
+    def run(self, context):
+        return CheckResult(False, self.name, &quot;policy: no writes ever&quot;)
+
+
+def test_fatal_check_stops_the_run(tmp_path):
+    script = [_j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}})]
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        checks=[AlwaysStop()],
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;list&quot;)
+    assert run.status == &quot;check_failed&quot;
+    assert run.steps == []
+    assert &quot;policy: no writes ever&quot; in run.result
+    events = _audit_events(run)
+    assert any(e[&quot;event&quot;] == &quot;run_stopped&quot; and e[&quot;outcome&quot;] == &quot;check_failed&quot; for e in events)
+
+
+class Flaky(Check):
+    name = &quot;flaky&quot;
+    stops_run = False
+
+    def __init__(self):
+        self.calls = 0
+
+    def run(self, context):
+        self.calls += 1
+        if self.calls == 1:
+            return CheckResult(False, self.name, &quot;first attempt rejected&quot;)
+        return CheckResult(True, self.name)
+
+
+def test_retryable_check_retries_and_continues(tmp_path):
+    script = [
+        _j({&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;t&quot;, &quot;file&quot;: &quot;f.py&quot;, &quot;line&quot;: 1, &quot;evidence&quot;: &quot;x&quot;, &quot;confidence&quot;: &quot;high&quot;}}),
+        _j({&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;t&quot;, &quot;file&quot;: &quot;f.py&quot;, &quot;line&quot;: 1, &quot;evidence&quot;: &quot;x&quot;, &quot;confidence&quot;: &quot;high&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(ScriptedModel(script=script), tmp_path, checks=[Flaky()], audit_dir=tmp_path / &quot;audit&quot;)
+    run = agent.run(&quot;draft&quot;)
+    assert run.status == &quot;finished&quot;
+    drafted = [s for s in run.steps if s[&quot;tool&quot;] == &quot;draft_finding&quot;]
+    assert len(drafted) == 1
+    assert drafted[0][&quot;result&quot;][&quot;title&quot;] == &quot;t&quot;
+    events = _audit_events(run)
+    assert any(e[&quot;event&quot;] == &quot;check_retry&quot; for e in events)
+
+
+def test_tool_not_on_allowlist_is_blocked(tmp_path):
+    # A mutating call with no approval is stopped by the approval check
+    # before it ever reaches the tool — that is the governed behaviour.
+    (tmp_path / &quot;f.py&quot;).write_text(&quot;x = 1\n&quot;)
+    script = [
+        _j({&quot;tool&quot;: &quot;write_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;f.py&quot;, &quot;content&quot;: &quot;x = 2\n&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(ScriptedModel(script=script), tmp_path, audit_dir=tmp_path / &quot;audit&quot;)
+    run = agent.run(&quot;write&quot;)
+    assert run.status == &quot;check_failed&quot;
+    assert (tmp_path / &quot;f.py&quot;).read_text() == &quot;x = 1\n&quot;
+    assert &quot;without human approval&quot; in run.result
+
+
+def test_allowlist_enforced_at_registry_level(tmp_path):
+    from governed_agent.tools import ToolContext, ToolError, ToolRegistry
+
+    registry = ToolRegistry(allowlist=[&quot;read_file&quot;])
+    ctx = ToolContext(repo_root=tmp_path)
+    with pytest.raises(ToolError, match=&quot;not on this run&apos;s allowlist&quot;):
+        registry.call(&quot;write_file&quot;, {&quot;path&quot;: &quot;f.py&quot;, &quot;content&quot;: &quot;x = 2\n&quot;}, ctx)
+
+
+def test_write_gate_blocks_without_allow_write(tmp_path):
+    (tmp_path / &quot;f.py&quot;).write_text(&quot;x = 1\n&quot;)
+    script = [
+        _j({&quot;tool&quot;: &quot;write_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;f.py&quot;, &quot;content&quot;: &quot;x = 2\n&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        config=AgentConfig(allowlist=[&quot;write_file&quot;], approve=lambda action: True),
+        allow_write=False,
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;write&quot;)
+    assert (tmp_path / &quot;f.py&quot;).read_text() == &quot;x = 1\n&quot;
+    events = _audit_events(run)
+    assert any(
+        e[&quot;event&quot;] == &quot;tool_error&quot; and &quot;read-only&quot; in e[&quot;error&quot;] for e in events
+    )
+
+
+def test_write_gate_allows_with_approval(tmp_path):
+    (tmp_path / &quot;f.py&quot;).write_text(&quot;x = 1\n&quot;)
+    script = [
+        _j({&quot;tool&quot;: &quot;write_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;f.py&quot;, &quot;content&quot;: &quot;x = 2\n&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        config=AgentConfig(allowlist=[&quot;write_file&quot;], approve=lambda action: True),
+        allow_write=True,
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;write&quot;)
+    assert run.status == &quot;finished&quot;
+    assert (tmp_path / &quot;f.py&quot;).read_text() == &quot;x = 2\n&quot;
+
+
+def test_approval_denied_blocks_write(tmp_path):
+    (tmp_path / &quot;f.py&quot;).write_text(&quot;x = 1\n&quot;)
+    script = [
+        _j({&quot;tool&quot;: &quot;write_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;f.py&quot;, &quot;content&quot;: &quot;x = 2\n&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(
+        ScriptedModel(script=script),
+        tmp_path,
+        config=AgentConfig(allowlist=[&quot;write_file&quot;], approve=lambda action: False),
+        allow_write=True,
+        audit_dir=tmp_path / &quot;audit&quot;,
+    )
+    run = agent.run(&quot;write&quot;)
+    assert run.status == &quot;check_failed&quot;
+    assert (tmp_path / &quot;f.py&quot;).read_text() == &quot;x = 1\n&quot;
+    assert &quot;without human approval&quot; in run.result
+
+
+def test_path_confinement_blocks_escape(tmp_path):
+    script = [
+        _j({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;../outside.txt&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;done&quot;}),
+    ]
+    agent = Agent(ScriptedModel(script=script), tmp_path, audit_dir=tmp_path / &quot;audit&quot;)
+    run = agent.run(&quot;read&quot;)
+    events = _audit_events(run)
+    assert any(
+        e[&quot;event&quot;] == &quot;tool_error&quot; and &quot;escapes the repo root&quot; in e[&quot;error&quot;] for e in events
+    )</file><file path="tests/test_models.py">&quot;&quot;&quot;Tests for the model backends.&quot;&quot;&quot;
+
+import json
+
+import pytest
+
+from governed_agent.models import CloudModel, OllamaModel, ScriptedModel
+
+
+def test_scripted_model_plays_script_then_stops():
+    model = ScriptedModel(script=[&apos;{&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}&apos;], seed=0)
+    first = model.complete([{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;go&quot;}])
+    assert json.loads(first.text)[&quot;tool&quot;] == &quot;list_dir&quot;
+    second = model.complete([{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;go&quot;}])
+    assert json.loads(second.text)[&quot;done&quot;] is True
+
+
+def test_scripted_model_empty_script_is_done():
+    model = ScriptedModel(script=[], seed=0)
+    assert json.loads(model.complete([]).text)[&quot;done&quot;] is True
+
+
+def test_scripted_model_is_deterministic():
+    script = [&apos;{&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;a.py&quot;}}&apos;]
+    a = ScriptedModel(script=script, seed=0)
+    b = ScriptedModel(script=script, seed=0)
+    assert a.complete([]).text == b.complete([]).text
+    assert a.complete([]).text == b.complete([]).text
+
+
+def test_scripted_model_variants_by_seed():
+    variants = {
+        0: [&apos;{&quot;done&quot;: true, &quot;result&quot;: &quot;seed zero&quot;}&apos;],
+        1: [&apos;{&quot;done&quot;: true, &quot;result&quot;: &quot;seed one&quot;}&apos;],
+    }
+    a = ScriptedModel(variants=variants, seed=0)
+    b = ScriptedModel(variants=variants, seed=1)
+    assert json.loads(a.complete([]).text)[&quot;result&quot;] == &quot;seed zero&quot;
+    assert json.loads(b.complete([]).text)[&quot;result&quot;] == &quot;seed one&quot;
+
+
+def test_ollama_model_fails_clearly_when_no_server():
+    model = OllamaModel(model=&quot;llama3.1:8b&quot;, host=&quot;http://127.0.0.1:1&quot;)
+    with pytest.raises(RuntimeError, match=&quot;Ollama is not reachable&quot;):
+        model.complete([{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;hi&quot;}])
+
+
+def test_cloud_model_requires_api_key_at_call_time(monkeypatch):
+    monkeypatch.delenv(&quot;GOVERNED_AGENT_API_KEY&quot;, raising=False)
+    model = CloudModel()
+    with pytest.raises(RuntimeError, match=&quot;No cloud API key&quot;):
+        model.complete([{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;hi&quot;}])
+    assert model.cost_usd(1000, 1000) is None  # no price configured: unknown, not invented</file><file path="tests/test_reviewer.py">&quot;&quot;&quot;Tests for the evidence-first repo reviewer.&quot;&quot;&quot;
+
+import json
+from pathlib import Path
+
+from governed_agent.models import ScriptedModel
+from governed_agent.reviewer import review_repo
+
+ROOT = Path(__file__).resolve().parents[1]
+DEMO_REPO = ROOT / &quot;demo-repo&quot;
+
+
+def _j(obj):
+    return json.dumps(obj)
+
+
+DEMO_SCRIPT = [
+    _j({&quot;tool&quot;: &quot;list_dir&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+    _j({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;calculator.py&quot;}}),
+    _j({&quot;tool&quot;: &quot;run_tests&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;.&quot;}}),
+    _j({&quot;tool&quot;: &quot;read_file&quot;, &quot;args&quot;: {&quot;path&quot;: &quot;test_calculator.py&quot;}}),
+    _j({&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;divide() uses integer division&quot;, &quot;file&quot;: &quot;calculator.py&quot;, &quot;line&quot;: 24, &quot;evidence&quot;: &quot;return a // b&quot;, &quot;confidence&quot;: &quot;high&quot;, &quot;severity&quot;: &quot;high&quot;}}),
+    _j({&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;average() divides by len(values) + 1&quot;, &quot;file&quot;: &quot;calculator.py&quot;, &quot;line&quot;: 31, &quot;evidence&quot;: &quot;return sum(values) / (len(values) + 1)&quot;, &quot;confidence&quot;: &quot;high&quot;, &quot;severity&quot;: &quot;high&quot;}}),
+    _j({&quot;done&quot;: True, &quot;result&quot;: &quot;reviewed calculator.py; two defects demonstrated by failing tests&quot;}),
+]
+
+
+def test_review_finds_both_injected_bugs(tmp_path):
+    report = review_repo(DEMO_REPO, ScriptedModel(script=DEMO_SCRIPT), audit_dir=tmp_path / &quot;audit&quot;)
+    assert report.status == &quot;finished&quot;
+    assert len(report.findings) == 2
+    by_line = {f.line: f for f in report.findings}
+    assert 24 in by_line and 31 in by_line
+    assert by_line[24].title == &quot;divide() uses integer division&quot;
+    assert by_line[24].confidence == &quot;high&quot;
+    assert by_line[24].file == &quot;calculator.py&quot;
+    assert by_line[31].title == &quot;average() divides by len(values) + 1&quot;
+    # Every finding cites a real file/line and carries evidence.
+    for f in report.findings:
+        assert f.evidence
+        assert (DEMO_REPO / f.file).exists()
+        assert 1 &lt;= f.line &lt;= len((DEMO_REPO / f.file).read_text().splitlines())
+    # Audit log and manifest written.
+    assert report.audit_path.exists()
+    assert report.manifest_path.exists()
+    assert report.run_id
+
+
+def test_review_rejects_fake_citation(tmp_path):
+    script = [
+        _j({&quot;tool&quot;: &quot;draft_finding&quot;, &quot;args&quot;: {&quot;title&quot;: &quot;Hidden defect&quot;, &quot;file&quot;: &quot;calculator.py&quot;, &quot;line&quot;: 999, &quot;evidence&quot;: &quot;def secret(): pass&quot;, &quot;confidence&quot;: &quot;medium&quot;, &quot;severity&quot;: &quot;high&quot;}}),
+        _j({&quot;done&quot;: True, &quot;result&quot;: &quot;review complete&quot;}),
+    ]
+    report = review_repo(DEMO_REPO, ScriptedModel(script=script), audit_dir=tmp_path / &quot;audit&quot;)
+    assert report.status == &quot;finished&quot;
+    assert report.findings == []  # the fake citation never became a finding
+
+
+def test_review_never_writes_or_sends(tmp_path):
+    report = review_repo(DEMO_REPO, ScriptedModel(script=DEMO_SCRIPT), audit_dir=tmp_path / &quot;audit&quot;)
+    assert report.status == &quot;finished&quot;
+    # The demo repo&apos;s source files are untouched. (Running its tests
+    # creates pytest cache dirs — normal pytest behaviour, not a write
+    # by the reviewer.)
+    source_files = sorted(
+        p.name for p in DEMO_REPO.iterdir() if p.name not in {&quot;.pytest_cache&quot;, &quot;__pycache__&quot;}
+    )
+    assert source_files == [&quot;README.md&quot;, &quot;calculator.py&quot;, &quot;test_calculator.py&quot;]
+    assert &quot;return a // b&quot; in (DEMO_REPO / &quot;calculator.py&quot;).read_text()
+
+
+def test_report_serializes(tmp_path):
+    report = review_repo(DEMO_REPO, ScriptedModel(script=DEMO_SCRIPT), audit_dir=tmp_path / &quot;audit&quot;)
+    data = json.loads(report.to_json())
+    assert data[&quot;run_id&quot;] == report.run_id
+    assert len(data[&quot;findings&quot;]) == 2
+    assert &quot;# Review:&quot; in report.to_markdown()
+    assert &quot;Findings: 2&quot; in report.to_markdown()</file><file path="tests/test_skills.py">&quot;&quot;&quot;Tests for the governed skills.&quot;&quot;&quot;
+
+from pathlib import Path
+
+from governed_agent.skills import load_skill, load_skills_dir, validate_skill
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS_DIR = ROOT / &quot;skills&quot;
+
+EXPECTED_SKILL_NAMES = [
+    &quot;check-before-send&quot;,
+    &quot;evidence-first-review&quot;,
+    &quot;governed-read&quot;,
+    &quot;local-model-eval-run&quot;,
+    &quot;trace-and-manifest&quot;,
+]
+
+
+def test_all_five_skills_load_and_validate():
+    skills = load_skills_dir(SKILLS_DIR)
+    assert sorted(s.name for s in skills) == sorted(EXPECTED_SKILL_NAMES)
+    for skill in skills:
+        problems = validate_skill(skill)
+        assert problems == [], f&quot;{skill.name}: {problems}&quot;
+
+
+def test_skill_has_required_sections():
+    for skill in load_skills_dir(SKILLS_DIR):
+        assert skill.missing_sections() == []
+        for section in (&quot;trigger&quot;, &quot;procedure&quot;, &quot;resources&quot;, &quot;checks&quot;, &quot;security&quot;):
+            assert getattr(skill, section).strip(), f&quot;{skill.name} missing {section}&quot;
+        assert len(skill.procedure.strip().splitlines()) &gt;= 2
+
+
+def test_bad_skill_fails_validation(tmp_path):
+    bad = tmp_path / &quot;SKILL.md&quot;
+    bad.write_text(&quot;# Bad skill\n\nOnly a title, no sections.\n&quot;)
+    skill = load_skill(bad)
+    problems = validate_skill(skill)
+    assert any(&quot;missing section: Trigger&quot; in p for p in problems)
+    assert any(&quot;missing section: Procedure&quot; in p for p in problems)
+
+
+def test_procedure_without_numbered_steps_is_flagged(tmp_path):
+    bad = tmp_path / &quot;SKILL.md&quot;
+    bad.write_text(
+        &quot;# Bad skill\n\n&quot;
+        &quot;## Trigger\nx\n\n## Procedure\nDo the thing.\n\n&quot;
+        &quot;## Resources\nx\n\n## Checks\nx\n\n## Security\nThis skill cannot write.\n&quot;
+    )
+    problems = validate_skill(load_skill(bad))
+    assert any(&quot;numbered steps&quot; in p for p in problems)
+
+
+def test_security_without_a_limit_is_flagged(tmp_path):
+    bad = tmp_path / &quot;SKILL.md&quot;
+    bad.write_text(
+        &quot;# Bad skill\n\n&quot;
+        &quot;## Trigger\nx\n\n## Procedure\n1. Do the thing.\n\n&quot;
+        &quot;## Resources\nx\n\n## Checks\nx\n\n## Security\nBe careful.\n&quot;
+    )
+    problems = validate_skill(load_skill(bad))
+    assert any(&quot;explicit limit&quot; in p for p in problems)</file><file path="CHANGELOG.md"># Changelog
+
+## v0.1.0 — 2026-11-10 (Phase 1 scaffold)
+
+First public scaffold of the governed-agent harness (Project 1 v1 +
+Project 2 v0 + the first 5 governed skills).
+
+- Deterministic agent harness (`governed_agent/harness.py`):
+  plan → act (one tool per step) → observe → check → finish/stop,
+  with max steps and a model-call budget. Step-level tracing and a run
+  manifest (model, prompt, tools, versions, seed) for every run.
+- Model backends (`governed_agent/models.py`): Ollama (local, plain
+  HTTP, no SDK), one cloud model via `GOVERNED_AGENT_API_KEY`, and a
+  deterministic scripted demo model that runs the whole suite with no
+  keys and no GPU.
+- Tool allowlist, read-only by default (`governed_agent/tools.py`):
+  human approval required before any write/send/delete/publish, plus a
+  tool-layer write gate. Path confinement keeps tools inside the repo.
+- Governed checks (`governed_agent/checks.py`): rules that can stop a
+  run — citation required, evidence must match the file, allowlist
+  enforcement, budget. Retryable failures retry; fatal failures stop.
+- Audit log (`governed_agent/audit.py`): a JSONL log plus a run
+  manifest written for every run.
+- Evidence-first repo reviewer (`governed_agent/reviewer.py`): every
+  finding cites file/line with a confidence grade; unverifiable claims
+  are recorded as `cannot_verify`. Drafts findings only — it never
+  sends, deletes, or publishes.
+- Eval suite (`governed_agent/evals.py`, `evals/`): 6 held-out tasks
+  (3 fix, 3 review) with task hashes and seeds, a harness-vs-model
+  ablation (baseline / low step budget / checks disabled), pass@k,
+  cost/latency/token reporting, a Markdown results table, and raw run
+  logs. Review quality is graded as precision on injected bugs and
+  false-positive rate.
+- Skills (`skills/`): the first 5 governed skills, each with trigger,
+  procedure, resources, checks, and security notes, plus tests.
+- `demo-repo/`: a demo repo fixture with two injected bugs, so the
+  reviewer runs end-to-end offline.
+- CLI entry points: `scripts/run_reviewer.py`, `scripts/run_evals.py`.
+- `evidence/`: the Phase 1 verification run&apos;s audit record (one JSONL
+  file + its run manifest).
+
+Verification for this release (run 2026-11-10, see `evidence/`):
+- Full pytest suite: **43 tests pass** (`python -m pytest -q`).
+- Reviewer on `demo-repo/` with the demo model (run `2dc271360ab8`,
+  status `finished`): finds both injected bugs with file/line
+  citations and high confidence — `calculator.py:24` (`divide` uses
+  `//`) and `calculator.py:31` (`average` divides by `len(values) +
+  1`) — and writes an audit log (28 events) plus run manifest.
+- Eval suite with the demo model (6 tasks x 3 seeds x 3 settings):
+  baseline pass@1 0.333, pass@2 0.667, pass@3 1.0; review precision
+  0.667, recall 0.667, false-positive rate 0.333. Ablations: checks
+  disabled drops review precision to 0.5 (fake citations get
+  through); low step budget drops review recall to 0.444. Results
+  table and raw logs produced; the published table is in `evidence/`.</file><file path="pyproject.toml">[build-system]
+requires = [&quot;setuptools&gt;=68&quot;]
+build-backend = &quot;setuptools.build_meta&quot;
+
+[project]
+name = &quot;governed-agent&quot;
+version = &quot;0.1.0&quot;
+description = &quot;A governed, evidence-first agent harness that runs locally and can be audited.&quot;
+requires-python = &quot;&gt;=3.10&quot;
+license = { text = &quot;Apache-2.0&quot; }
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = [&quot;tests&quot;]</file><file path="README.md"># governed-agent
+
+A governed, evidence-first agent harness that runs locally and can be
+audited.
+
+The idea, in one sentence: an agent that plans, acts through a small
+allowlisted tool set, and is checked by rules that can stop it — with a
+complete audit trail for every run, so any result can be reproduced
+and questioned.
+
+## Governed principles
+
+1. **Read-only by default.** The agent can read files, list
+   directories, and run tests. Anything that writes, sends, deletes,
+   or publishes needs a human&apos;s approval — and a second, separate
+   write gate in the tool layer. No approval, no write. Ever.
+2. **Checks can stop a run.** A check is a rule with teeth: a failed
+   check retries the step (a citation that doesn&apos;t exist, evidence
+   that doesn&apos;t match the file) or stops the run entirely (a tool
+   outside the allowlist, a blown budget). A check that cannot stop
+   the run is not a check.
+3. **Every finding cites evidence.** The reviewer drafts findings
+   only. Each finding must cite a file, a line, and the evidence text
+   that appears there, with a confidence grade (high / medium / low).
+   Anything that cannot be verified is recorded as `cannot_verify` —
+   never invented.
+4. **Every run is reproducible.** A run manifest records the model,
+   prompt, tools, versions, and seed. A JSONL audit log records every
+   step, observation, check outcome, and finding. Same seed, same
+   tools, same result.
+5. **Local first.** The default model is Ollama (plain HTTP, no SDK,
+   no key). A cloud model is available via an environment API key for
+   comparison only. A deterministic scripted demo model runs the whole
+   suite with no keys and no GPU.
+
+## Quickstart
+
+```bash
+git clone https://github.com/yashumani/governed-agent.git
+cd governed-agent
+python3 -m venv .venv &amp;&amp; .venv/bin/pip install pytest
+.venv/bin/python scripts/run_reviewer.py
+.venv/bin/python scripts/run_evals.py
+.venv/bin/python -m pytest -q
+```
+
+### Run the reviewer on the demo repo
+
+```bash
+.venv/bin/python scripts/run_reviewer.py
+```
+
+Reviews `demo-repo/` (a small calculator module with two injected
+bugs) with the demo model and prints the findings, each with a
+file/line citation and confidence grade, plus the audit log and run
+manifest paths. The reviewer drafts findings only — it never sends,
+deletes, or publishes.
+
+### Run the reviewer on your own repo (with Ollama)
+
+```bash
+ollama pull llama3.1:8b
+.venv/bin/python scripts/run_reviewer.py --repo /path/to/your/repo --model ollama
+```
+
+### Run the evals
+
+```bash
+.venv/bin/python scripts/run_evals.py
+```
+
+Runs 6 held-out tasks (3 fix, 3 review) across 3 seeds and 3
+harness settings (baseline, low step budget, checks disabled),
+writing `evals/results/results.md` (results table), raw logs in
+`evals/results/runs/`, and audit logs in `evals/results/audit/`.
+The demo model is scripted — these evals measure the harness, not
+model capability. `--model ollama` or `--model cloud` runs the same
+tasks against a real model.
+
+### Run the tests
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `governed_agent/` | The package: `harness.py` (plan→act→observe→check loop), `models.py` (Ollama / cloud / scripted demo), `tools.py` (allowlist, read-only tools, path confinement), `checks.py` (rules that can stop a run), `audit.py` (JSONL log + run manifest), `reviewer.py` (evidence-first findings), `evals.py` (held-out tasks, ablation, pass@k), `skills.py` (skill file loader/validator). |
+| `scripts/run_reviewer.py` | CLI: review a repo. |
+| `scripts/run_evals.py` | CLI: run the eval suite. |
+| `skills/` | The first 5 governed skills: evidence-first-review, governed-read, local-model-eval-run, check-before-send, trace-and-manifest. Each is a file with trigger, procedure, resources, checks, and security notes. |
+| `demo-repo/` | A demo repo fixture with two injected bugs (`calculator.py`: `divide` uses `//` at line 24, `average` divides by `len(values) + 1` at line 31), so the reviewer runs end-to-end offline. |
+| `evals/` | The held-out task set (`tasks.json`, hash-verified), fixtures, and results. |
+| `evidence/` | The Phase 1 verification run&apos;s audit record (one JSONL + its run manifest), the published eval results table + summary, and a README explaining how to reproduce both. Other run outputs are gitignored. |
+| `tests/` | pytest tests for the harness, reviewer, checks, evals, and skills. |
+
+## Phase 1 milestone
+
+A stranger can clone this repo, run the reviewer on their own repo
+with Ollama, and reproduce a published eval number from the logs in
+`evidence/`. That is the bar Phase 1 is built to. The verification
+run for this release is in `evidence/` — see `CHANGELOG.md`.
+
+## Planning targets
+
+Any adoption, star, or download figures mentioned in project planning
+are planning targets only — rough goals for growth, not measures of
+whether the work is good.</file></files></repomix>
